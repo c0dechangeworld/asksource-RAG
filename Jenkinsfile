@@ -67,14 +67,16 @@ pipeline {
       steps {
         // sshagent 临时注入私钥，凭据不落盘
         sshagent(credentials: [env.APP_CRED]) {
-          sh '''
-            set -e
-            ssh -o StrictHostKeyChecking=no -o ServerAliveInterval=15 \
-              "${APP_USER}@${APP_HOST}" "
-                cd '${DEPLOY_DIR}' &&
-                ./deploy/deploy.sh '${params.DEPLOY_REF}'
-              "
-          '''
+          // 用 withEnv 把 Groovy 的 params.DEPLOY_REF 导出成 shell 环境变量，
+          // 避免 ${params.x} 这种带点的表达式被原样丢给 /bin/sh 导致 Bad substitution
+          withEnv(["DEPLOY_REF=${params.DEPLOY_REF}"]) {
+            sh '''
+              set -e
+              ssh -o StrictHostKeyChecking=no -o ServerAliveInterval=15 \
+                "${APP_USER}@${APP_HOST}" \
+                "cd '${DEPLOY_DIR}' && ./deploy/deploy.sh '${DEPLOY_REF}'"
+            '''
+          }
         }
       }
     }
