@@ -56,7 +56,11 @@ sudo chmod 700 /home/deploy/.ssh && sudo chmod 600 /home/deploy/.ssh/authorized_
 ```bash
 # 管理口令用环境变量注入（不落盘）
 export JENKINS_ADMIN_PASSWORD='你的强口令'
+# --build 会在构建期用 jenkins-plugin-cli 把插件打进镜像（见 Dockerfile + plugins.txt）
 docker compose -f deploy/jenkins/docker-compose.jenkins.yml up -d --build
+# 若构建期下载插件慢/失败（默认走官方源），可切清华源重建：
+#   export JENKINS_UPDATE_CENTER=https://mirrors.tuna.tsinghua.edu.cn/jenkins/updates/update-center.json
+#   docker compose -f deploy/jenkins/docker-compose.jenkins.yml up -d --build
 docker logs asr_jenkins | grep -i 'initialAdminPassword'   # 若 wizard 仍需验证码
 docker exec asr_jenkins cat /var/jenkins_home/secrets/initialAdminPassword
 ```
@@ -72,7 +76,7 @@ ssh -N -L 8080:localhost:8080 ubuntu@<服务器公网IP>
 
 ### 0.5 Jenkins 初始化配置（在 UI 里）
 
-1. 装插件：**Pipeline**、**SSH Agent**、**Credentials Binding**。
+1. **插件已预置进镜像**（Pipeline / SSH Agent / Credentials Binding，见 `deploy/jenkins/plugins.txt`）：初始化向导走到「Customize Jenkins / 安装插件」这一步时，直接选 **Select plugins to install 并取消全部勾选**（或 Install 时不额外选）→ 完成即可，**无需再联网下载**。若某插件仍缺失，再到 Manage Jenkins → Plugins 单独补装。
 2. 建两个 **SSH Username with private key** 凭据：
    - `github-ssh`：私钥=能只读拉 GitHub 的 key（建议仓库 Deploy Key read-only）。
    - `app-server-ssh`：私钥=上面 `jenkins_deploy_key` 的内容（Username 填 `deploy`）。

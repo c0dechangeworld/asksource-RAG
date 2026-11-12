@@ -1,0 +1,10 @@
+# AskSourceRAG Jenkins 预置插件清单（构建期由 jenkins-plugin-cli 下载打进镜像）
+# 每行一个插件短名（或 shortName:version）。
+#   workflow-aggregator  = "Pipeline" 聚合包，含 Pipeline: API / SCM API / Milestone Step / workflow-job 等
+#   git                  = Git 插件（Jenkinsfile 检出 SCM 需要，通常随 Pipeline 依赖带入，这里显式锁定更稳）
+#   ssh-agent            = SSH Agent（Jenkinsfile 里 sshagent{...} 步骤使用）
+#   credentials-binding  = Credentials Binding（withCredentials / 凭据绑定）
+workflow-aggregator
+git
+ssh-agent
+credentials-binding

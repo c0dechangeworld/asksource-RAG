@@ -8,6 +8,10 @@ services:
     build:
       context: .                 # 本目录 deploy/jenkins/
       dockerfile: Dockerfile
+      args:
+        # 插件下载源。默认官方；若构建期下载慢/失败，export 下列变量切清华源重建：
+        #   export JENKINS_UPDATE_CENTER=https://mirrors.tuna.tsinghua.edu.cn/jenkins/updates/update-center.json
+        JENKINS_UPDATE_CENTER: ${JENKINS_UPDATE_CENTER:-https://updates.jenkins.io/current/update-center.json}
     image: asr/jenkins:local
     container_name: asr_jenkins
     restart: unless-stopped
