@@ -163,6 +163,23 @@ ssh -i jenkins_deploy_key deploy@<应用服务器IP> 'cd /opt/asksourcerag && wh
    - Script Path：**Jenkinsfile**
 3. 保存。首次可 **Build with Parameters** 手动跑一次，验证各阶段。
 
+### 5.1 「Pipeline script from SCM」是如何找到并执行 Jenkinsfile 的
+
+Jenkins 并不是凭空知道项目里有 `Jenkinsfile`，而是**先按 SCM 配置把代码拉下来，再按 Script Path 去读那个文件**。理解这条依赖链对排障很关键：
+
+```
+Repository URL + Credentials + Branch  ──▶  ① 检出（clone/fetch 到 Jenkins 自己的 workspace）
+                                                   │
+Script Path（相对仓库根）             ──▶  ② 在检出结果里定位该文件
+                                                   │
+                                                   ▼  ③ 读出内容，交给 Pipeline 引擎执行 stages
+```
+
+- **Script Path 是「相对于仓库根目录」的路径**：填 `Jenkinsfile` 即读 `仓库根/Jenkinsfile`；若在子目录要写成 `deploy/Jenkinsfile`。找不到会报 `Could not find any Jenkinsfile`。
+- **它读的是远端仓库当前分支里已提交的版本**，不是本地 Mac、也不是服务器 `/opt/asksourcerag` 上的文件。本地改了 Jenkinsfile 但没 `git push` 到 `main`，Jenkins 看不到。
+- **第①步（拉代码）是前置依赖**：`Repository URL` 连通性校验、以及整个构建，都先依赖 `github-ssh` 凭据能拉下仓库。**拉取失败时报错来自①，与②的 Script Path 无关**（例如 `Permission denied (publickey)` / `error in libcrypto` 都属于①的凭据/私钥问题）。
+- **轻量检出（Lightweight Checkout）**：为读 Jenkinsfile 这一步，Jenkins 默认只单独取回 Script Path 那个文件（仍用同一套 SCM 凭据），不必整仓下载；但凭据不通/文件取不到时，错误同样归到①。
+
 ---
 
 ## 6. push 自动触发（可选）

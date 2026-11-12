@@ -36,7 +36,7 @@ pipeline {
   }
 
   options {
-    timestamps()
+    // 注：timestamps() 需 Timestamper 插件；本机未装，故去掉（仅控制台时间戳，纯装饰，不影响流水线）
     disableConcurrentBuilds()          // 单机资源紧，严禁并发构建
     buildDiscarder(logRotator(numToKeepStr: '20'))
   }
