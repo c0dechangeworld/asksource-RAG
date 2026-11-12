@@ -16,3 +16,6 @@ deploy/connect.env
 .idea/
 .vscode/
 .DS_Store
+
+# 本地隧道脚本（写死了服务器 IP，属个人环境配置，不入库）
+deploy/jenkins/tunnel.sh
