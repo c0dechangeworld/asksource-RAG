@@ -1,0 +1,37 @@
+# AskSourceRAG 单机版 Jenkins 控制器编排（与业务应用同机部署）
+# 单独成文件，避免污染业务 docker-compose.yml。
+# 启动： docker compose -f deploy/jenkins/docker-compose.jenkins.yml up -d
+name: asr-jenkins
+
+services:
+  jenkins:
+    build:
+      context: .                 # 本目录 deploy/jenkins/
+      dockerfile: Dockerfile
+    image: asr/jenkins:local
+    container_name: asr_jenkins
+    restart: unless-stopped
+    # ---- 资源封顶：4G 机器上给 Jenkins 硬上限，避免它挤爆业务 ----
+    mem_limit: 1g
+    environment:
+      # 压住 JVM 堆，配合 mem_limit 双保险；避免构建期 OOM 连坐 MySQL/backend
+      JAVA_OPTS: "-Xmx768m -Djenkins.install.runSetupWizard=true"
+      JENKINS_ADMIN_ID: admin
+      JENKINS_ADMIN_PASSWORD: ${JENKINS_ADMIN_PASSWORD:?请先 export JENKINS_ADMIN_PASSWORD=强口令}
+    volumes:
+      - jenkins_home:/var/jenkins_home
+    ports:
+      # 只绑 127.0.0.1：公网访问不到 Jenkins UI。远程管理用 SSH 隧道（见 SETUP.md）
+      - "127.0.0.1:8080:8080"
+    # 让容器内 host.docker.internal 解析到宿主机：Jenkins 据此 SSH 回宿主机执行 deploy.sh
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    networks: [jenkinsnet]
+
+networks:
+  jenkinsnet:
+    driver: bridge
+
+volumes:
+  jenkins_home:
+    driver: local
