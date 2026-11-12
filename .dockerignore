@@ -1,0 +1,29 @@
+# 根上下文 .dockerignore —— 仅作用于 context 为仓库根的构建（frontend）
+# 目的：缩小发送给 daemon 的上下文体积，并坚决排除本机依赖与秘密文件
+
+# VCS / IDE
+.git/
+.gitignore
+.idea/
+
+# 本机依赖与产物（镜像内会重新 install/build）
+**/node_modules/
+frontend/dist/
+backend/.venv/
+**/__pycache__/
+**/*.pyc
+
+# 秘密与本机配置：绝不进任何镜像
+**/.env
+backend/keys/
+
+# 运行时数据 / 备份
+data/
+backup/
+
+# 后端目录不参与前端镜像构建（后端有独立的 backend/ 上下文）
+backend/
+
+# 部署脚本自身无需进前端镜像（nginx.conf 单独 COPY，靠 ! 例外保留）
+deploy/*
+!deploy/nginx.conf

@@ -1,0 +1,55 @@
+"""核心配置：通过 pydantic-settings 从环境变量 / .env 读取。"""
+from functools import lru_cache
+from pathlib import Path
+
+from pydantic import field_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+# backend/ 目录：以代码位置为锚点，兼容从任意工作目录启动
+BASE_DIR = Path(__file__).resolve().parents[2]
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=BASE_DIR / ".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    # --- 应用 ---
+    app_name: str = "AskSourceRAG"
+    api_prefix: str = "/api"  # 网关统一前缀；服务名与版本在各 router 声明（如 /auth/v1）
+    debug: bool = False
+
+    # --- 数据库 ---
+    database_url: str = "mysql+aiomysql://root:changeme@localhost:3306/asksource"
+    db_echo: bool = False
+
+    # --- JWT / 安全 ---
+    # RS256 非对称签名：私钥签发、公钥验证
+    jwt_private_key_path: str = "keys/jwt_private.pem"
+    jwt_public_key_path: str = "keys/jwt_public.pem"
+    jwt_algorithm: str = "RS256"
+    # 保留：非 JWT 的其他随机密钥用途（如未来的一次性验证码签名）
+    secret_key: str = "please-generate-a-random-secret"
+    access_token_expire_minutes: int = 15
+    refresh_token_expire_days: int = 7
+
+    # --- 跨域（开发期前端走 Vite 代理时不触发；直连时需在此白名单）---
+    cors_origins: list[str] = ["http://localhost:5173", "http://127.0.0.1:5173"]
+
+    @field_validator("jwt_private_key_path", "jwt_public_key_path", mode="after")
+    @classmethod
+    def _resolve_key_path(cls, v: str) -> str:
+        """相对路径统一按 BASE_DIR 解析，兼容从项目根或 backend/ 启动。"""
+        p = Path(v)
+        return str(p if p.is_absolute() else BASE_DIR / p)
+
+
+@lru_cache
+def get_settings() -> Settings:
+    """返回带缓存的全局配置单例。"""
+    return Settings()
+
+
+settings = get_settings()

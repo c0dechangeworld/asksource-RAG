@@ -1,0 +1,155 @@
+# AskSourceRAG 生产编排：db(MySQL) + backend(FastAPI) + frontend(Nginx)
+# 目标机器：2C4G 单机。内存切分：db≈1G / backend≈1G / frontend≈128M，其余留给系统。
+# 变量来自同目录 .env（由 .env.example 复制而来）。
+name: asksourcerag
+
+services:
+  # ---------------- 数据库（自建，省钱方案）----------------
+  db:
+    image: mysql:8.0
+    container_name: asr_db
+    restart: unless-stopped
+    mem_limit: 1g
+    command:
+      - --default-authentication-plugin=mysql_native_password
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+      - --innodb-buffer-pool-size=512M     # 4G 机器下取内存的一半偏保守，给后端留空间
+      - --max-connections=150
+    environment:
+      MYSQL_ROOT_PASSWORD: ${DB_ROOT_PASSWORD:?必须在 .env 设置 DB_ROOT_PASSWORD}
+      MYSQL_DATABASE: ${DB_NAME:-asksource}
+      MYSQL_USER: ${DB_USER:?必须在 .env 设置 DB_USER}
+      MYSQL_PASSWORD: ${DB_PASSWORD:?必须在 .env 设置 DB_PASSWORD}
+    volumes:
+      - mysql_data:/var/lib/mysql          # 数据持久化到 named volume，down 不丢数据
+      # 首次初始化 SQL（可选）：放 deploy/mysql-init/*.sql，仅空卷时执行一次
+      - ./deploy/mysql-init:/docker-entrypoint-initdb.d:ro
+    # 关键：不把 3306 暴露到宿主机/公网，只有 compose 内部网络可达
+    networks: [appnet]
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-p${DB_ROOT_PASSWORD}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 40s
+
+  # ---------------- 后端 FastAPI ----------------
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: asr_backend
+    restart: unless-stopped
+    mem_limit: 1g
+    environment:
+      APP_NAME: ${APP_NAME:-AskSourceRAG}
+      DEBUG: ${DEBUG:-false}
+      DB_ECHO: ${DB_ECHO:-false}
+      # 连 db 服务（容器网络内主机名 = db），不要写 localhost
+      DATABASE_URL: mysql+aiomysql://${DB_USER}:${DB_PASSWORD}@db:3306/${DB_NAME:-asksource}
+      SECRET_KEY: ${SECRET_KEY:?必须在 .env 设置 SECRET_KEY}
+      JWT_ALGORITHM: RS256
+      JWT_PRIVATE_KEY_PATH: keys/jwt_private.pem
+      JWT_PUBLIC_KEY_PATH: keys/jwt_public.pem
+      ACCESS_TOKEN_EXPIRE_MINUTES: ${ACCESS_TOKEN_EXPIRE_MINUTES:-15}
+      REFRESH_TOKEN_EXPIRE_DAYS: ${REFRESH_TOKEN_EXPIRE_DAYS:-7}
+      # 前后端经 Nginx 同域反代，正常无需跨域白名单；确需直连后端再填
+      CORS_ORIGINS: ${CORS_ORIGINS:-[]}
+      UVICORN_WORKERS: ${UVICORN_WORKERS:-2}
+      # ---- 向量库（预留，暂不启用）---- 未来接入 pymilvus 时统一读这两个变量：
+      #   起步(milvus-lite)：MILVUS_URI=/app/data/milvuslite/milvus.db（进程内文件库）
+      #   升级(Milvus server)：MILVUS_URI=http://milvus:19530 + MILVUS_TOKEN
+      # 现不注入，避免误导；启用时取消注释并同步 .env。
+      # MILVUS_URI: ${MILVUS_URI:-}
+      # MILVUS_TOKEN: ${MILVUS_TOKEN:-}
+    volumes:
+      # 私钥不进镜像，从宿主机只读挂载（部署手册含生成命令）
+      - ./backend/keys:/app/keys:ro
+      # ---- 预留：milvus-lite 本地库文件目录（需可写，容器内 appuser uid=10001）----
+      # 启用前先在宿主机 mkdir -p data/milvus-lite && chown -R 10001:10000 data/milvus-lite
+      # - ./data/milvus-lite:/app/data/milvuslite
+    depends_on:
+      db:
+        condition: service_healthy        # 等 MySQL 健康再启动（入口会跑 alembic）
+    networks: [appnet]
+    # 8000 不映射到宿主机，仅 Nginx 反代访问；临时排查可放开下面 ports
+    # ports:
+    #   - "127.0.0.1:8000:8000"
+
+  # ---------------- 前端 Nginx（静态 + 反代）----------------
+  frontend:
+    build:
+      context: .                           # 根上下文，便于同时 COPY frontend/ 与 deploy/nginx.conf
+      dockerfile: frontend/Dockerfile
+    container_name: asr_frontend
+    restart: unless-stopped
+    mem_limit: 128m
+    ports:
+      - "80:80"                            # 上线后由 certbot / 云 LB 再加 443
+      # - "443:443"
+    depends_on:
+      - backend
+    networks: [appnet]
+
+  # ============================================================================
+  # 向量库 —— Milvus Standalone 三件套（预留模板，默认不启动）
+  # 启用前提：机器内存需升级到 8G+（当前 2C4G 已被 MySQL+backend+nginx 占满，硬塞会 OOM）。
+  # 启用方式（二选一）：
+  #   1) 取消下面 milvus/etcd/minio 三个 service 的注释；
+  #   2) 并把 backend 的 MILVUS_URI 切到 http://milvus:19530 + MILVUS_TOKEN，去掉 lite 挂载。
+  #   然后：docker compose --profile milvus up -d
+  # 起步阶段先用 milvus-lite（见 backend 注释的挂载），无需本节，不额外占内存。
+  # ----------------------------------------------------------------------------
+  # milvus:
+  #   image: milvusdb/milvus:v2.4.x        # 启用时锁定具体小版本
+  #   container_name: asr_milvus
+  #   profiles: ["milvus"]
+  #   restart: unless-stopped
+  #   mem_limit: 3g
+  #   command: ["milvus", "run", "standalone"]
+  #   environment:
+  #     ETCD_ENDPOINTS: etcd:2379
+  #     MINIO_ADDRESS: minio:9000
+  #   volumes:
+  #     - ./data/milvus/milvus:/var/lib/milvus
+  #   depends_on: [etcd, minio]
+  #   networks: [appnet]
+  #   # 19530 不对公网，仅 backend 经容器内网访问
+  #
+  # etcd:
+  #   image: quay.io/coreos/etcd:v3.5.14
+  #   container_name: asr_etcd
+  #   profiles: ["milvus"]
+  #   restart: unless-stopped
+  #   mem_limit: 512m
+  #   environment:
+  #     ETCD_AUTO_COMPACTION_MODE: revision
+  #     ETCD_AUTO_COMPACTION_RETENTION: "1000"
+  #     ETCD_QUOTA_BACKEND_BYTES: "4294967296"
+  #   volumes:
+  #     - ./data/milvus/etcd:/etcd
+  #   command: etcd -advertise-client-urls=http://etcd:2379 -listen-client-urls http://0.0.0.0:2379 --data-dir /etcd
+  #   networks: [appnet]
+  #
+  # minio:
+  #   image: minio/minio:RELEASE.2024-01-01T00-00-00Z   # 启用时锁定具体版本
+  #   container_name: asr_minio
+  #   profiles: ["milvus"]
+  #   restart: unless-stopped
+  #   mem_limit: 1g
+  #   environment:
+  #     MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
+  #     MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?启用 milvus 需在 .env 设置 MINIO_ROOT_PASSWORD}
+  #   volumes:
+  #     - ./data/milvus/minio:/minio_data
+  #   command: minio server /minio_data --console-address ":9001"
+  #   networks: [appnet]
+
+networks:
+  appnet:
+    driver: bridge
+
+volumes:
+  mysql_data:
+    driver: local

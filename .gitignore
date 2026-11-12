@@ -1,0 +1,15 @@
+.env
+# RSA 签名私钥，绝不入库
+keys/
+__pycache__/
+*.pyc
+.venv/
+
+# 部署运行时产物（数据库备份、可能的本地 data 目录）
+backup/
+data/
+
+# IDE / 编辑器配置（本地状态，不入库）
+.idea/
+.vscode/
+.DS_Store
