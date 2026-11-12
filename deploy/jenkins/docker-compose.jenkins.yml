@@ -9,9 +9,10 @@ services:
       context: .                 # 本目录 deploy/jenkins/
       dockerfile: Dockerfile
       args:
-        # 插件下载源。默认官方；若构建期下载慢/失败，export 下列变量切清华源重建：
-        #   export JENKINS_UPDATE_CENTER=https://mirrors.tuna.tsinghua.edu.cn/jenkins/updates/update-center.json
-        JENKINS_UPDATE_CENTER: ${JENKINS_UPDATE_CENTER:-https://updates.jenkins.io/current/update-center.json}
+        # 插件下载源。默认留空=用镜像内置官方更新中心（首尔机直连最快最稳）。
+        # 如需镜像加速才 export 覆盖（勿用会 307 的 current/update-center.json）：
+        #   export JENKINS_UPDATE_CENTER=https://<镜像站>/jenkins/updates/update-center.json
+        JENKINS_UPDATE_CENTER: ${JENKINS_UPDATE_CENTER:-}
     image: asr/jenkins:local
     container_name: asr_jenkins
     restart: unless-stopped
