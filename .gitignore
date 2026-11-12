@@ -9,6 +9,9 @@ __pycache__/
 backup/
 data/
 
+# 云服务器连接本地配置（含服务器 IP/密钥路径，不入库）
+deploy/connect.env
+
 # IDE / 编辑器配置（本地状态，不入库）
 .idea/
 .vscode/
