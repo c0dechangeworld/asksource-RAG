@@ -227,3 +227,39 @@ Script Path（相对仓库根）             ──▶  ② 在检出结果里�
 | `docker: permission denied` | `deploy` 用户没进 docker 组（第 3 步），加入后需重连会话 |
 | 健康校验一直失败并回滚 | 看 `docker compose logs backend`；多半是 alembic 迁移或 `.env` 里 `DATABASE_URL` 问题 |
 | git reset 冲突/脏工作区 | 服务器上有本地改动：`git status` 检查，清掉非跟踪产物或 `git stash` 后重试 |
+
+---
+
+## 10. 应用日志（落盘）
+
+前后端日志**同时**走 stdout（`docker logs` 仍可查）和宿主机文件（重建不丢）。文件均按大小轮转（单文件 10MB，保留 5 份）。
+
+### 10.1 一次性权限准备（在服务器上执行，deploy 无 sudo，需 ubuntu 做一次）
+容器内后端以 **uid=10001** 写 `./logs/backend`，该目录必须对其可写：
+```bash
+cd /opt/asksourcerag
+sudo mkdir -p logs/backend logs/nginx
+sudo chown -R 10001:10000 logs/backend      # 后端日志目录归 appuser
+sudo chown -R deploy:deploy logs/nginx      # nginx 主进程以 root 写，保持可写即可
+```
+> 日志目录已被 `.gitignore` 排除（`/logs/`），不会随 `git pull/reset` 丢失或被覆盖。
+> **即使权限漏配也不会让服务挂**：`log_config` 写不进文件会自动降级为仅 stdout，`docker logs` 照常可看。
+
+### 10.2 日志文件位置
+```
+logs/backend/app.<pid>.log     # 后端全量（含 uvicorn 访问/异常 traceback）
+logs/backend/error.<pid>.log   # 后端仅 ERROR 及以上 ← 查报错首选
+logs/nginx/access.log          # 前端访问日志
+logs/nginx/error.log           # 前端错误日志(warn+)
+```
+uvicorn 跑 2 个 worker，故日志按 **pid 分片**（避免多进程轮转互踩），查错时一并 grep 多个 error 文件即可。
+
+### 10.3 查看 / 排查
+```bash
+# 后端报错
+grep -r . /opt/asksourcerag/logs/backend/error.*.log | tail -50
+# nginx 错误
+tail -f /opt/asksourcerag/logs/nginx/error.log
+# 两种方式仍可：docker logs asr_backend / asr_frontend
+```
+日志级别通过 `.env` 的 `LOG_LEVEL`（默认 INFO）调整；本地开发时文件落在 `backend/logs/`（同样已忽略）。

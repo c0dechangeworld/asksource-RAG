@@ -38,6 +38,17 @@ class Settings(BaseSettings):
     # --- 跨域（开发期前端走 Vite 代理时不触发；直连时需在此白名单）---
     cors_origins: list[str] = ["http://localhost:5173", "http://127.0.0.1:5173"]
 
+    # --- 日志 ---
+    log_level: str = "INFO"       # DEBUG / INFO / WARNING / ERROR
+    log_dir: str = "logs"         # 相对路径按 BASE_DIR 解析；容器内为 /app/logs
+
+    @field_validator("log_dir", mode="after")
+    @classmethod
+    def _resolve_log_dir(cls, v: str) -> str:
+        """相对路径按 BASE_DIR 解析，兼容容器(/app)与本地开发(backend/)。"""
+        p = Path(v)
+        return str(p if p.is_absolute() else BASE_DIR / p)
+
     @field_validator("jwt_private_key_path", "jwt_public_key_path", mode="after")
     @classmethod
     def _resolve_key_path(cls, v: str) -> str:
