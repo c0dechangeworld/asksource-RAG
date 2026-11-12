@@ -6,8 +6,9 @@
 FROM node:26-alpine AS build
 WORKDIR /app
 
-# lockfileVersion 9.0 → 固定 pnpm 9，避免版本漂移导致 --frozen-lockfile 失败
-RUN corepack enable && corepack prepare pnpm@9.15.0 --activate
+# Node 26 起官方镜像不再内置 corepack，直接用 npm 全局装 pnpm。
+# 版本锁 pnpm@9：与 pnpm-lock.yaml 的 lockfileVersion 9.0 匹配，避免 --frozen-lockfile 报错。
+RUN npm install -g pnpm@9
 
 # 先装依赖（缓存层）
 COPY frontend/package.json frontend/pnpm-lock.yaml ./
