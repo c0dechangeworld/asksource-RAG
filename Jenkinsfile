@@ -42,6 +42,17 @@ pipeline {
   }
 
   stages {
+    stage('构建时间') {
+      steps {
+        // 不依赖 Timestamper 插件，直接用 shell 的 date 打印构建时刻（强制北京时区）
+        sh 'echo "🕒 构建开始时间: $(TZ=Asia/Shanghai date "+%Y-%m-%d %H:%M:%S %Z")"'
+        script {
+          env.BUILD_TIME = sh(script: 'TZ=Asia/Shanghai date "+%Y-%m-%d %H:%M:%S %Z"', returnStdout: true).trim()
+          currentBuild.displayName = "#${env.BUILD_NUMBER} ${params.DEPLOY_REF} · ${env.BUILD_TIME}"
+        }
+      }
+    }
+
     stage('检出代码') {
       steps {
         git branch: 'main', url: env.REPO, credentialsId: env.GITHUB_CRED
@@ -84,7 +95,7 @@ pipeline {
   }
 
   post {
-    success { echo "✅ 部署成功：${params.DEPLOY_REF} @${env.SHORT_SHA}" }
+    success { echo "✅ 部署成功：${params.DEPLOY_REF} @${env.SHORT_SHA}（构建时间 ${env.BUILD_TIME}）" }
     failure {
       echo "❌ 失败。回滚：用参数 DEPLOY_REF 填上一个良好 commit 重新触发即可（deploy.sh 也会自动回滚）。"
     }
