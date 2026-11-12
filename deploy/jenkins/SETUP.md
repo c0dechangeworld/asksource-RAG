@@ -1,22 +1,90 @@
 # AskSourceRAG × Jenkins 部署接入指南
 
-本目录配合仓库根的 [`Jenkinsfile`](../../Jenkinsfile) 与 [`deploy/deploy.sh`](../deploy.sh) 使用，采用**策略 A**：Jenkins 只做编排与校验，真正部署动作通过 SSH 在应用服务器上执行 `deploy.sh`（就地 `git pull + docker compose build/up`）。
+本目录配合仓库根的 [`Jenkinsfile`](../../Jenkinsfile) 与 [`deploy/deploy.sh`](../deploy.sh) 使用，采用 **SSH 远程执行模型**：Jenkins 只做编排与校验，真正部署动作通过 SSH 在目标机执行 `deploy.sh`（就地 `git pull + docker compose build/up`）。
+
+- **单机部署**（Jenkins 与应用同机，当前采用）：见下面「第 0 节」，`APP_HOST=host.docker.internal`。
+- **双机部署**（Jenkins 独立机）：见 1~9 节，`APP_HOST` 填应用机内网 IP。
 
 ```
 开发者 push → GitHub
                   │ (webhook / 手动)
                   ▼
              Jenkins 编排
-   检出 → 后端import检查 → 前端build检查
-                  │ SSH(app-server-ssh)
+   检出(取 SHA) → SSH 目标机跑 deploy.sh → 外部健康校验
+                  │
                   ▼
-        应用服务器执行 deploy/deploy.sh <REF>
-   fetch→切版本→compose build→up -d→本地健康校验(失败自动回滚)
+        deploy/deploy.sh <REF>：fetch→切版本→compose build→up -d→健康校验(失败自动回滚)
 ```
 
 ---
 
-## 1. 前置条件
+## 0. 单机安装（Jenkins 与应用同处一台服务器 —— 当前采用）
+
+> 前提认知：本机 2C4G 已被 MySQL+backend+nginx 占满，同机跑 Jenkins 属**资源紧平衡**。以下 4 条防护务必全部做到，否则一次构建高峰可能把业务 OOM 拖死。
+
+### 0.1 必备防护（三件事）
+
+```bash
+# ① 加 2G swap（构建峰值兜底，防直接 OOM kill 业务；重启失效需持久化见下）
+sudo fallocate -l 2G /swapfile && sudo chmod 600 /swapfile
+sudo mkswap /swapfile && sudo swapon /swapfile
+echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab
+
+# ② 内存现状自查（确保有余量）
+free -h
+```
+
+- ③ Jenkins 内存已在 `docker-compose.jenkins.yml` 里封顶：`mem_limit: 1g` + `JAVA_OPTS -Xmx768m`。
+- ④ 并发已禁：`Jenkinsfile` 的 `disableConcurrentBuilds()`，且全局 executor 数请在 UI 里设为 **1**（Manage Jenkins → Systems → # of executors = 1）。
+
+### 0.2 建部署用户并授权
+
+```bash
+sudo useradd -m -s /bin/bash deploy
+sudo usermod -aG docker deploy
+sudo chown -R deploy:deploy /opt/asksourcerag
+
+# 生成 Jenkins→宿主机 的专用密钥（无口令，供容器内自动 SSH）
+ssh-keygen -t ed25519 -N '' -f jenkins_deploy_key
+sudo -u deploy mkdir -p /home/deploy/.ssh
+cat jenkins_deploy_key.pub | sudo tee -a /home/deploy/.ssh/authorized_keys
+sudo chmod 700 /home/deploy/.ssh && sudo chmod 600 /home/deploy/.ssh/authorized_keys
+```
+
+### 0.3 启动 Jenkins
+
+```bash
+# 管理口令用环境变量注入（不落盘）
+export JENKINS_ADMIN_PASSWORD='你的强口令'
+docker compose -f deploy/jenkins/docker-compose.jenkins.yml up -d --build
+docker logs asr_jenkins | grep -i 'initialAdminPassword'   # 若 wizard 仍需验证码
+docker exec asr_jenkins cat /var/jenkins_home/secrets/initialAdminPassword
+```
+
+### 0.4 访问 UI（端口只绑 127.0.0.1，走 SSH 隧道，绝不开公网 8080）
+
+在你自己的电脑（不是服务器上）建隧道：
+
+```bash
+ssh -N -L 8080:localhost:8080 ubuntu@<服务器公网IP>
+# 然后浏览器打开  http://localhost:8080   用 admin / JENKINS_ADMIN_PASSWORD 登录
+```
+
+### 0.5 Jenkins 初始化配置（在 UI 里）
+
+1. 装插件：**Pipeline**、**SSH Agent**、**Credentials Binding**。
+2. 建两个 **SSH Username with private key** 凭据：
+   - `github-ssh`：私钥=能只读拉 GitHub 的 key（建议仓库 Deploy Key read-only）。
+   - `app-server-ssh`：私钥=上面 `jenkins_deploy_key` 的内容（Username 填 `deploy`）。
+3. `Jenkinsfile` 已按单机填好 `APP_HOST=host.docker.internal`、`APP_USER=deploy`，一般**无需改**。
+4. 新建 **Pipeline** 任务，Script Path = `Jenkinsfile`，SCM 用 `github-ssh` 拉本仓库。
+5. **Build with Parameters** 跑一次：应依次绿过「检出 → 部署到宿主机 → 外部健康校验」。
+
+> 若健康校验通过但你想验证回滚：把 `DEPLOY_REF` 填一个较早的 commit SHA 再跑，`deploy.sh` 会切过去重建。
+
+---
+
+## 1. 前置条件（双机场景）
 
 - 一台独立机器/VM 跑 Jenkins（**不要**装在那台 2C4G 应用机上，避免构建抢占内存把业务 OOM）。
 - 应用服务器已完成 [deploy/README.md](../README.md) 的部署初始化（已 `git clone` 到 `/opt/asksourcerag`，`.env`、`backend/keys/` 就位，`docker compose up -d` 正常）。
@@ -123,7 +191,7 @@ ssh -i jenkins_deploy_key deploy@<应用服务器IP> 'cd /opt/asksourcerag && wh
 
 - **密钥不入库**：`.env`、`backend/keys/`、`data/`、`backup/` 均被 `.gitignore` 排除，`git pull/reset` 不会带到服务器也不会被 Jenkins 覆盖——服务器上这两样只本地维护。
 - **最小权限**：`deploy` 用户只给 docker 组，不给 sudo root；`github-ssh` 用只读 Deploy Key。
-- **别把 Jenkins 放应用机**：2C4G 内存已被业务占满，CI 并发构建会挤垮服务。
+- **资源隔离（首选） vs 同机（当前）**：理想是 Jenkins 独立机避免与业务抢资源；若像现在这样同机部署，务必落实第 0 节的 swap + 内存封顶 + 单执行器，并避开业务高峰时段触发构建。
 - **并发保护**：`Jenkinsfile` 已设 `disableConcurrentBuilds()`，避免两次部署互相踩。
 - 若启用了 Milvus（当前仅预留），其 profile 不在这条流水线里，需另配或手动 `--profile milvus`。
 
