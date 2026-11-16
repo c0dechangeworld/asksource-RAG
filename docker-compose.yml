@@ -69,6 +69,9 @@ services:
       MILVUS_URI: ${MILVUS_URI:-}
       MILVUS_TOKEN: ${MILVUS_TOKEN:-}
       MILVUS_COLLECTION_PREFIX: ${MILVUS_COLLECTION_PREFIX:-kb_}
+      # ---- 文件存储层 ---- 值来自根 .env；local 落盘目录对应下面 uploads 挂载
+      STORAGE_BACKEND: ${STORAGE_BACKEND:-local}
+      UPLOAD_DIR: ${UPLOAD_DIR:-/app/data/uploads}
     volumes:
       # 私钥不进镜像，从宿主机只读挂载（部署手册含生成命令）
       - ./backend/keys:/app/keys:ro
@@ -77,6 +80,9 @@ services:
       # ---- milvus-lite 本地库文件目录（宿主机需预建且可写，容器内 appuser uid=10001）----
       # 首次部署前：mkdir -p data/milvus-lite && chown -R 10001:10000 data/milvus-lite
       - ./data/milvus-lite:/app/data/milvuslite
+      # ---- 原始文档落盘目录（对应 UPLOAD_DIR；宿主机需预建且可写）----
+      # 首次部署前：mkdir -p data/uploads && chown -R 10001:10000 data/uploads
+      - ./data/uploads:/app/data/uploads
     depends_on:
       db:
         condition: service_healthy        # 等 MySQL 健康再启动（入口会跑 alembic）
