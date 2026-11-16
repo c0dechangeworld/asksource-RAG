@@ -22,6 +22,10 @@ export default defineConfig({
         target: 'http://127.0.0.1:8000', // auth 服务
         changeOrigin: true,
       },
+      '/api/kb': {
+        target: 'http://127.0.0.1:8000', // kb 知识库（暂与 auth 同应内，chunk 微服务上线后再拆）
+        changeOrigin: true,
+      },
       // '/api/chunk': {
       //   target: 'http://127.0.0.1:8001', // chunk 服务（待上线）
       //   changeOrigin: true,

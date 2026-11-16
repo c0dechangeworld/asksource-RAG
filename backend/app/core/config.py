@@ -49,10 +49,21 @@ class Settings(BaseSettings):
     milvus_token: str = ""                  # server 模式 "user:password"；lite 忽略
     milvus_collection_prefix: str = "kb_"    # collection 名 = 前缀 + kb_id
 
+    # --- 文件存储层（原始文档落盘/读取；后端可插拔）---
+    storage_backend: str = "local"          # local | oss（后续）；决定 app/core/file_store 的实现
+    upload_dir: str = "./data/uploads"      # local 后端根目录；相对路径按 BASE_DIR 解析，容器内为 /app/data/uploads
+
     @field_validator("log_dir", mode="after")
     @classmethod
     def _resolve_log_dir(cls, v: str) -> str:
         """相对路径按 BASE_DIR 解析，兼容容器(/app)与本地开发(backend/)。"""
+        p = Path(v)
+        return str(p if p.is_absolute() else BASE_DIR / p)
+
+    @field_validator("upload_dir", mode="after")
+    @classmethod
+    def _resolve_upload_dir(cls, v: str) -> str:
+        """local 存储根目录按 BASE_DIR 解析(同 log_dir)，兼容从任意目录启动。"""
         p = Path(v)
         return str(p if p.is_absolute() else BASE_DIR / p)
 

@@ -5,6 +5,7 @@ import AppLayout from '@/components/layout/AppLayout'
 import HomePage from '@/pages/HomePage'
 import ChatPage from '@/pages/ChatPage'
 import KBPage from '@/pages/KBPage'
+import KBDetailPage from '@/pages/KBDetailPage'
 import FavoritesPage from '@/pages/FavoritesPage'
 import HistoryPage from '@/pages/HistoryPage'
 import SettingsPage from '@/pages/SettingsPage'
@@ -51,6 +52,7 @@ export default function App() {
           <Route path="/" element={<HomePage />} />
           <Route path="/chat" element={<ChatPage />} />
           <Route path="/kb" element={<KBPage />} />
+          <Route path="/kb/:id" element={<KBDetailPage />} />
           <Route path="/fav" element={<FavoritesPage />} />
           <Route path="/history" element={<HistoryPage />} />
           <Route path="/settings" element={<SettingsPage />} />

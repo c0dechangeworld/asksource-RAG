@@ -7,7 +7,6 @@ from fastapi import APIRouter, BackgroundTasks, File, Form, HTTPException, Uploa
 
 from app.api.deps import CurrentUser, DBSession
 from app.schemas.knowledge import (
-    DocumentCreate,
     DocumentOut,
     DocumentUpdate,
     DocumentUpload,
@@ -17,7 +16,7 @@ from app.schemas.knowledge import (
 )
 from app.schemas.token import MessageOut
 from app.services.kb_service import KbError, KnowledgeService
-from app.tasks.kb_vector import drop_collection_for_kb, ensure_collection_for_kb
+from app.tasks.kb_vector import drop_collection_for_kb
 
 # 完整路径 = /api(网关) + /kb(服务) + /v1(本服务版本) + 具体端点
 # 当前挂在 auth 应用内，chunk 微服务(8001)落地后整组迁出
@@ -122,33 +121,6 @@ async def list_documents(kb_id: int, session: DBSession, current_user: CurrentUs
     except KbError as exc:
         raise _to_http(exc) from exc
     return [DocumentOut.model_validate(d) for d in docs]
-
-
-@router.post(
-    "/bases/{kb_id}/documents",
-    response_model=DocumentOut,
-    status_code=status.HTTP_201_CREATED,
-    summary="登记文档（库内禁止同名，重名则 409；文件上传流水线后续接入）",
-)
-async def register_document(
-    kb_id: int, payload: DocumentCreate, background_tasks: BackgroundTasks,
-    session: DBSession, current_user: CurrentUser,
-):
-    service = get_kb_service(session)
-    try:
-        doc = await service.register_document(
-            user=current_user,
-            kb_id=kb_id,
-            name=payload.name,
-            file_type=payload.file_type,
-            file_size=payload.file_size,
-            file_hash=payload.file_hash,
-        )
-    except KbError as exc:
-        raise _to_http(exc) from exc
-    # 首次有文档入库：提交后懒建 collection（幂等·尽力而为；写向量阶段会再兜底）
-    background_tasks.add_task(ensure_collection_for_kb, kb_id)
-    return DocumentOut.model_validate(doc)
 
 
 @router.post(

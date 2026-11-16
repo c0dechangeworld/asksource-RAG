@@ -1,7 +1,6 @@
 """知识库与文档的请求/响应模型。"""
 from __future__ import annotations
 
-import re
 from datetime import datetime
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -12,9 +11,6 @@ ALLOWED_EMBEDDING_MODELS: dict[str, int] = {
     "dashscope:text-embedding-v3": 1024,
 }
 DEFAULT_EMBEDDING_MODEL = "dashscope:text-embedding-v3"
-
-_FILE_HASH_RE = re.compile(r"^[0-9a-f]{64}$")
-_FILE_TYPE_RE = re.compile(r"^[a-z0-9]{1,32}$")
 
 
 class KnowledgeBaseCreate(BaseModel):
@@ -51,33 +47,26 @@ class KnowledgeBaseOut(BaseModel):
     update_time: datetime
 
 
-class DocumentCreate(BaseModel):
-    """文档登记（元数据）：真实文件上传与解析流水线在后续步骤接入。"""
-
-    name: str = Field(..., min_length=1, max_length=255, examples=["运维手册.pdf"])
-    file_type: str = Field(..., examples=["pdf"])
-    file_size: int = Field(..., ge=0, description="字节数")
-    file_hash: str = Field(..., description="文件内容 sha256（十六进制小写）", examples=["0" * 64])
-
-    @field_validator("file_hash")
-    @classmethod
-    def _check_hash(cls, v: str) -> str:
-        if not _FILE_HASH_RE.match(v):
-            raise ValueError("file_hash 必须是 64 位十六进制小写字符串")
-        return v
-
-    @field_validator("file_type")
-    @classmethod
-    def _check_type(cls, v: str) -> str:
-        if not _FILE_TYPE_RE.match(v):
-            raise ValueError("file_type 必须是 1-32 位小写字母/数字，如 pdf、docx、md")
-        return v
-
-
 class DocumentUpdate(BaseModel):
     """文档当前仅开放重命名（同名冲突由服务层校验）。"""
 
     name: str = Field(..., min_length=1, max_length=255)
+
+
+class DocumentUpload(BaseModel):
+    """上传文档请求的非文件字段（multipart 中与 file 一起提交）。
+
+    file_type/file_size/file_hash 由服务端从上传文件派生，不收客户端输入。
+    """
+
+    name: str | None = Field(default=None, max_length=255, description="文档名，缺省用上传文件名")
+    immediate_index: bool = Field(
+        default=False,
+        description=(
+            "是否立即入库：True 同步跑完解析/切分/嵌入并落向量后才返回；"
+            "False 仅登记+落盘并投递后台流水线，接口立即返回、状态由轮询获取。"
+        ),
+    )
 
 
 class DocumentOut(BaseModel):
