@@ -34,6 +34,14 @@ class _UploadTooLarge(Exception):
     """流式落盘累计字节超 upload_max_bytes：仅用于中断 save 并触发半成品清理，不外泄。"""
 
 
+def _format_size_limit(n_bytes: int) -> str:
+    """字节上限转人类可读：≥1MB 用 MB(非整除留一位小数)，否则用 KB。"""
+    mb = n_bytes / (1024 * 1024)
+    if mb >= 1:
+        return f"{mb:.0f} MB" if abs(mb - round(mb)) < 0.05 else f"{mb:.1f} MB"
+    return f"{n_bytes / 1024:.0f} KB"
+
+
 class KnowledgeService:
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
@@ -139,7 +147,7 @@ class KnowledgeService:
         except _UploadTooLarge:
             # save 内部已 unlink 半成品；此处 delete 幂等兼做跨后端保险
             await storage.delete(key)
-            raise KbError(f"文件超过大小上限（{max_bytes} 字节）", code=413)
+            raise KbError(f"文件超过大小上限（{_format_size_limit(max_bytes)}）", code=413)
         except Exception as exc:  # noqa: BLE001 - 落盘失败清理半成品并向用户报错
             await storage.delete(key)
             raise KbError("文件存储失败", code=500) from exc

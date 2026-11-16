@@ -229,7 +229,14 @@ export default function KBDetailPage() {
         </div>
       ) : null}
 
-      {toast && <Toast message={toast.message} tone={toast.tone} onDismiss={() => setToast(null)} />}
+      {toast && (
+        <Toast
+          message={toast.message}
+          tone={toast.tone}
+          duration={toast.tone === 'error' ? 3000 : undefined}
+          onDismiss={() => setToast(null)}
+        />
+      )}
     </div>
   )
 }
