@@ -42,6 +42,13 @@ class Settings(BaseSettings):
     log_level: str = "INFO"       # DEBUG / INFO / WARNING / ERROR
     log_dir: str = "logs"         # 相对路径按 BASE_DIR 解析；容器内为 /app/logs
 
+    # --- Milvus 向量层（一库一 collection，懒建）---
+    # 空字符串 = 向量层未启用，所有向量操作优雅 no-op（本地纯 MySQL 开发可跑）；
+    # 统一 URI 契约：lite 填文件路径(如 ./data/milvus_kb.db)，Standalone 填 http://milvus:19530
+    milvus_uri: str = ""
+    milvus_token: str = ""                  # server 模式 "user:password"；lite 忽略
+    milvus_collection_prefix: str = "kb_"    # collection 名 = 前缀 + kb_id
+
     @field_validator("log_dir", mode="after")
     @classmethod
     def _resolve_log_dir(cls, v: str) -> str:
@@ -53,6 +60,16 @@ class Settings(BaseSettings):
     @classmethod
     def _resolve_key_path(cls, v: str) -> str:
         """相对路径统一按 BASE_DIR 解析，兼容从项目根或 backend/ 启动。"""
+        p = Path(v)
+        return str(p if p.is_absolute() else BASE_DIR / p)
+
+    @field_validator("milvus_uri", mode="after")
+    @classmethod
+    def _resolve_milvus_uri(cls, v: str) -> str:
+        """lite 文件路径按 BASE_DIR 解析(同 log_dir)，兼容从任意目录启动；
+        http(s) URL(Standalone) 与空值(未启用)原样保留。"""
+        if not v or v.startswith(("http://", "https://")):
+            return v
         p = Path(v)
         return str(p if p.is_absolute() else BASE_DIR / p)
 

@@ -65,20 +65,18 @@ services:
       # 日志：级别 + 落盘目录（与下面 ./logs/backend 挂载对应）
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
       LOG_DIR: /app/logs
-      # ---- 向量库（预留，暂不启用）---- 未来接入 pymilvus 时统一读这两个变量：
-      #   起步(milvus-lite)：MILVUS_URI=/app/data/milvuslite/milvus.db（进程内文件库）
-      #   升级(Milvus server)：MILVUS_URI=http://milvus:19530 + MILVUS_TOKEN
-      # 现不注入，避免误导；启用时取消注释并同步 .env。
-      # MILVUS_URI: ${MILVUS_URI:-}
-      # MILVUS_TOKEN: ${MILVUS_TOKEN:-}
+      # ---- 向量库（Milvus-lite）---- 值来自根 .env；lite 为进程内文件库，路径对应下面挂载
+      MILVUS_URI: ${MILVUS_URI:-}
+      MILVUS_TOKEN: ${MILVUS_TOKEN:-}
+      MILVUS_COLLECTION_PREFIX: ${MILVUS_COLLECTION_PREFIX:-kb_}
     volumes:
       # 私钥不进镜像，从宿主机只读挂载（部署手册含生成命令）
       - ./backend/keys:/app/keys:ro
       # 应用日志落盘到宿主机 ./logs/backend（需可写于 uid=10001，见 SETUP）
       - ./logs/backend:/app/logs
-      # ---- 预留：milvus-lite 本地库文件目录（需可写，容器内 appuser uid=10001）----
-      # 启用前先在宿主机 mkdir -p data/milvus-lite && chown -R 10001:10000 data/milvus-lite
-      # - ./data/milvus-lite:/app/data/milvuslite
+      # ---- milvus-lite 本地库文件目录（宿主机需预建且可写，容器内 appuser uid=10001）----
+      # 首次部署前：mkdir -p data/milvus-lite && chown -R 10001:10000 data/milvus-lite
+      - ./data/milvus-lite:/app/data/milvuslite
     depends_on:
       db:
         condition: service_healthy        # 等 MySQL 健康再启动（入口会跑 alembic）
