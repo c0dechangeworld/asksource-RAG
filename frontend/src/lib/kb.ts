@@ -20,7 +20,7 @@ export interface KnowledgeBase {
   update_time: string
 }
 
-/** 对应后端 DocumentOut（真实上传流水线未接，登记后 status 停在 pending） */
+/** 对应后端 DocumentOut（上传成功后落盘+建档，status 停在 pending；解析/嵌入流水线为后续步骤） */
 export interface KbDocument {
   id: number
   kb_id: number
@@ -58,5 +58,20 @@ export function createKnowledgeBase(input: {
   return kbClient.request<KnowledgeBase>('/bases', {
     method: 'POST',
     body: JSON.stringify(input),
+  })
+}
+
+/**
+ * 上传文档：multipart 提交到 /bases/{kb_id}/documents/upload，成功返回 pending 文档(202)。
+ * file 为唯一文件字段；immediate_index 固定 false（同步入库流水线未接）。
+ * 后端校验会以 detail 抛出：类型不在白名单 415、超大小上限 413、库内同名 409、空名 422。
+ */
+export function uploadDocument(kbId: number, file: File): Promise<KbDocument> {
+  const form = new FormData()
+  form.append('file', file)
+  form.append('immediate_index', 'false')
+  return kbClient.request<KbDocument>(`/bases/${kbId}/documents/upload`, {
+    method: 'POST',
+    body: form,
   })
 }

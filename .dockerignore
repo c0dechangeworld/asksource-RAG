@@ -5,6 +5,11 @@
 .git/
 .gitignore
 .idea/
+.vscode/
+
+# macOS 元数据（根级与各子目录散落的 .DS_Store）
+.DS_Store
+**/.DS_Store
 
 # 本机依赖与产物（镜像内会重新 install/build）
 **/node_modules/
@@ -20,6 +25,8 @@ backend/keys/
 # 运行时数据 / 备份
 data/
 backup/
+# 宿主机日志挂载目录（compose ./logs/backend、./logs/nginx）：无需发送给 daemon
+logs/
 
 # 后端目录不参与前端镜像构建（后端有独立的 backend/ 上下文）
 backend/

@@ -2,12 +2,12 @@
  * 知识库详情页：上半只读展示库元信息，下半直接内嵌库内文档列表（同页拉取，免去二次跳转）。
  * 数据来自 GET /api/kb/v1/bases/{id} 与 GET /api/kb/v1/bases/{id}/documents；
  * 非本人库(403)/不存在(404) 由 http 抛出后在页面内提示。
- * 「上传文档」按钮仅占位——后端尚无真实文件上传端点（解析/embedding 流水线为第 3 步），点击给出即将上线提示。
+ * 「上传文档」为真实上传：选文件即 POST /api/kb/v1/bases/{id}/documents/upload（multipart），成功后刷新文档列表。
  */
-import { useCallback, useEffect, useState } from 'react'
-import type { ReactNode } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import type { ChangeEvent, ReactNode } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
-import { getKnowledgeBase, listDocuments } from '@/lib/kb'
+import { getKnowledgeBase, listDocuments, uploadDocument } from '@/lib/kb'
 import type { KbDocument, KnowledgeBase } from '@/lib/kb'
 import Toast from '@/components/ui/Toast'
 
@@ -48,7 +48,9 @@ export default function KBDetailPage() {
   const [docs, setDocs] = useState<KbDocument[]>([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
-  const [toast, setToast] = useState('')
+  const [toast, setToast] = useState<{ message: string; tone: 'success' | 'error' } | null>(null)
+  const [uploading, setUploading] = useState(false)
+  const fileInputRef = useRef<HTMLInputElement>(null)
 
   const load = useCallback(async () => {
     if (!Number.isInteger(kbId) || kbId <= 0) {
@@ -72,6 +74,26 @@ export default function KBDetailPage() {
   useEffect(() => {
     void load()
   }, [load])
+
+  /** 选定文件即上传：成功后刷新文档列表(保持后端排序)，失败以 Toast 呈现后端 detail */
+  const onFileChosen = useCallback(
+    async (e: ChangeEvent<HTMLInputElement>) => {
+      const file = e.target.files?.[0]
+      e.target.value = '' // 允许连续选同一文件仍触发 change
+      if (!file) return
+      setUploading(true)
+      try {
+        const doc = await uploadDocument(kbId, file)
+        setDocs(await listDocuments(kbId))
+        setToast({ message: `已上传：${doc.name}`, tone: 'success' })
+      } catch (err) {
+        setToast({ message: err instanceof Error ? err.message : '上传失败', tone: 'error' })
+      } finally {
+        setUploading(false)
+      }
+    },
+    [kbId],
+  )
 
   return (
     <div className="mx-auto w-full max-w-4xl p-6">
@@ -124,14 +146,22 @@ export default function KBDetailPage() {
           <div className="rounded-xl border border-gray-200 bg-white p-6 shadow-sm">
             <div className="flex items-center justify-between gap-3">
               <h2 className="text-base font-semibold text-gray-900">库内文档</h2>
-              {/* 上传仅占位：真实流水线（第 3 步）未接 */}
+              {/* 上传文档：触发隐藏 input；上传中禁用并改文案。accept 仅为选择器友好提示，以后端白名单为准 */}
               <button
                 type="button"
-                onClick={() => setToast('文件上传功能即将上线，敬请期待')}
-                className="shrink-0 rounded-lg bg-indigo-600 px-3 py-1.5 text-sm font-medium text-white transition hover:bg-indigo-500 active:scale-[.99]"
+                disabled={uploading}
+                onClick={() => fileInputRef.current?.click()}
+                className="shrink-0 rounded-lg bg-indigo-600 px-3 py-1.5 text-sm font-medium text-white transition hover:bg-indigo-500 active:scale-[.99] disabled:cursor-not-allowed disabled:opacity-60"
               >
-                + 上传文档
+                {uploading ? '上传中…' : '+ 上传文档'}
               </button>
+              <input
+                ref={fileInputRef}
+                type="file"
+                className="hidden"
+                accept=".pdf,.doc,.docx,.ppt,.pptx,.xls,.xlsx,.csv,.tsv,.txt,.md,.html,.htm,.json"
+                onChange={(e) => void onFileChosen(e)}
+              />
             </div>
 
             {docs.length === 0 ? (
@@ -181,7 +211,7 @@ export default function KBDetailPage() {
         </div>
       ) : null}
 
-      {toast && <Toast message={toast} tone="success" onDismiss={() => setToast('')} />}
+      {toast && <Toast message={toast.message} tone={toast.tone} onDismiss={() => setToast(null)} />}
     </div>
   )
 }

@@ -96,7 +96,11 @@ function failAuth(): void {
 export function createApiClient(baseURL: string, config: ClientConfig = {}) {
   /** 发一次请求(仅负责拼 URL / 头，返回原始 Response) */
   async function send(path: string, init: RequestInit, bearer?: string): Promise<Response> {
-    const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+    // multipart(FormData)：不手设 Content-Type，交给浏览器自动带 boundary；
+    // 若强行设成 application/json 反而会让后端 multipart 解析失败。
+    const isMultipart = init.body instanceof FormData
+    const headers: Record<string, string> = {}
+    if (!isMultipart) headers['Content-Type'] = 'application/json'
     if (bearer) headers.Authorization = `Bearer ${bearer}`
     return fetch(`${baseURL}${path}`, { ...init, headers })
   }
