@@ -1,11 +1,14 @@
 """知识库与文档的 CRUD 路由。全部端点需登录，且仅库 Owner 可操作。"""
 from __future__ import annotations
 
+from pathlib import PurePosixPath
 from typing import Annotated
 
 from fastapi import APIRouter, BackgroundTasks, File, Form, HTTPException, UploadFile, status
 
 from app.api.deps import CurrentUser, DBSession
+from app.core.config import settings
+from app.core.file_store import DEFAULT_CHUNK_SIZE
 from app.schemas.knowledge import (
     DocumentOut,
     DocumentUpdate,
@@ -16,7 +19,7 @@ from app.schemas.knowledge import (
 )
 from app.schemas.token import MessageOut
 from app.services.kb_service import KbError, KnowledgeService
-from app.tasks.kb_vector import drop_collection_for_kb
+from app.tasks.kb_vector import drop_collection_for_kb, ensure_collection_for_kb
 
 # 完整路径 = /api(网关) + /kb(服务) + /v1(本服务版本) + 具体端点
 # 当前挂在 auth 应用内，chunk 微服务(8001)落地后整组迁出
@@ -29,6 +32,16 @@ def _to_http(exc: KbError) -> HTTPException:
 
 def get_kb_service(session: DBSession) -> KnowledgeService:
     return KnowledgeService(session)
+
+
+def _basename(name: str) -> str:
+    """取纯文件名，剥离任何目录成分(兼容 / 与 \\)，防路径注入。"""
+    return PurePosixPath(name.replace("\\", "/")).name
+
+
+def _derive_type(name: str) -> str:
+    """从扩展名派生 file_type(小写、去点)；无扩展名返回空串。"""
+    return PurePosixPath(name).suffix.lower().lstrip(".")
 
 
 # ==================== 知识库 ====================
@@ -127,25 +140,50 @@ async def list_documents(kb_id: int, session: DBSession, current_user: CurrentUs
     "/bases/{kb_id}/documents/upload",
     response_model=DocumentOut,
     status_code=status.HTTP_202_ACCEPTED,
-    summary="上传文档（multipart；immediate_index 控制同步入库 or 异步流水线）",
+    summary="上传文档（multipart：流式落盘+建档；解析/切分/嵌入流水线待接）",
 )
 async def upload_document(
     kb_id: int,
+    background_tasks: BackgroundTasks,
     session: DBSession,
     current_user: CurrentUser,
     file: Annotated[UploadFile, File(description="待上传的文档文件")],
     payload: Annotated[DocumentUpload, Form()],
 ):
-    """上传端点——仅接口契约，流水线实现待号令。
+    # 名称：payload 显指定优先，否则用上传文件名；一律净化为基名防路径注入。
+    name = _basename(payload.name or file.filename or "")
+    if not name:
+        raise HTTPException(status_code=422, detail="文件名为空，无法建档")
+    file_type = _derive_type(name)
+    if not file_type:
+        raise HTTPException(status_code=415, detail="无法从文件名确定类型，请携带扩展名")
+    allowed = settings.allowed_extension_set
+    if allowed and file_type not in allowed:
+        raise HTTPException(
+            status_code=415,
+            detail=f"不支持的文件类型 .{file_type}，允许：{', '.join(sorted(allowed))}",
+        )
 
-    规划语义：服务端从 file 派生 name/file_type/file_size/file_hash，登记 kb_documents
-    并落盘；payload.immediate_index=True 则同步跑完解析/切分/嵌入入库后返回 ready 文档，
-    =False 则投递后台作业、立即以 202 返回 pending 文档。当前两者均未实现。
-    """
-    raise HTTPException(
-        status_code=status.HTTP_501_NOT_IMPLEMENTED,
-        detail="上传入库流水线尚未实现（解析/切分/向量入库待接）",
-    )
+    async def chunks():
+        while True:
+            chunk = await file.read(DEFAULT_CHUNK_SIZE)
+            if not chunk:
+                break
+            yield chunk
+
+    service = get_kb_service(session)
+    try:
+        doc = await service.upload_document(
+            user=current_user, kb_id=kb_id, name=name, file_type=file_type, chunks=chunks()
+        )
+    except KbError as exc:
+        raise _to_http(exc) from exc
+    finally:
+        await file.close()
+    # 首次有文档入库：提交后懒建 collection（幂等·尽力而为；写向量阶段会再兜底）
+    background_tasks.add_task(ensure_collection_for_kb, kb_id)
+    # payload.immediate_index 预留：待解析/切分/嵌入流水线接入后，True 走同步入库、False 走后台作业
+    return DocumentOut.model_validate(doc)
 
 
 @router.get(

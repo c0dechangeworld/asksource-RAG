@@ -72,6 +72,9 @@ services:
       # ---- 文件存储层 ---- 值来自根 .env；local 落盘目录对应下面 uploads 挂载
       STORAGE_BACKEND: ${STORAGE_BACKEND:-local}
       UPLOAD_DIR: ${UPLOAD_DIR:-/app/data/uploads}
+      # ---- 上传防护 ---- 单文件上限(字节，0=不限) + 扩展名白名单(逗号分隔)；值来自根 .env
+      UPLOAD_MAX_BYTES: ${UPLOAD_MAX_BYTES:-52428800}
+      UPLOAD_ALLOWED_EXTENSIONS: ${UPLOAD_ALLOWED_EXTENSIONS:-pdf,doc,docx,ppt,pptx,xls,xlsx,csv,tsv,txt,md,html,htm,json}
     volumes:
       # 私钥不进镜像，从宿主机只读挂载（部署手册含生成命令）
       - ./backend/keys:/app/keys:ro

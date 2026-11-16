@@ -1,10 +1,14 @@
 """知识库业务层：权限校验、同名禁止、级联软删等规则集中于此。"""
 from __future__ import annotations
 
+import hashlib
 import uuid
+from collections.abc import AsyncIterator
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import settings
+from app.core.file_store import get_storage
 from app.models.kb_document import DocStatus, KbDocument
 from app.models.knowledge_base import KnowledgeBase
 from app.models.user import User
@@ -24,6 +28,10 @@ class KbError(Exception):
         super().__init__(message)
         self.message = message
         self.code = code
+
+
+class _UploadTooLarge(Exception):
+    """流式落盘累计字节超 upload_max_bytes：仅用于中断 save 并触发半成品清理，不外泄。"""
 
 
 class KnowledgeService:
@@ -90,31 +98,59 @@ class KnowledgeService:
         await self._get_owned_kb(user, kb_id)
         return await self.docs.list_by_kb(kb_id)
 
-    async def register_document(
+    async def upload_document(
         self,
         *,
         user: User,
         kb_id: int,
         name: str,
         file_type: str,
-        file_size: int,
-        file_hash: str,
+        chunks: AsyncIterator[bytes],
     ) -> KbDocument:
-        """文档登记：库内禁止同名。已存在同名则拒绝，由用户自行更名或删除后重传。
-        真实文件流水线（步骤 3）接入后由上传接口复用本方法。"""
+        """上传文档：流式落盘(顺带累计 size / 计算 sha256) + 登记 kb_documents 行(status=pending)。
+
+        库内禁止同名；key 服务端生成(kb/{kb_id}/{uuid}/{name})，写入与登记同处一个流程。
+        解析/切分/嵌入入库流水线由后续步骤推进，本方只到“落盘+建档”。
+        """
         await self._get_owned_kb(user, kb_id)
 
         if await self.docs.get_by_kb_and_name(kb_id, name) is not None:
             raise KbError("库内已存在同名文档，请重命名或删除后重新上传", code=409)
 
+        storage = get_storage()
+        key = f"kb/{kb_id}/{uuid.uuid4().hex}/{name}"
+        max_bytes = settings.upload_max_bytes
+        digest = hashlib.sha256()
+        size = 0
+
+        async def _counting():
+            nonlocal size
+            async for chunk in chunks:
+                if not chunk:
+                    continue
+                size += len(chunk)
+                if max_bytes and size > max_bytes:
+                    raise _UploadTooLarge
+                digest.update(chunk)
+                yield chunk
+
+        try:
+            await storage.save(key, _counting())
+        except _UploadTooLarge:
+            # save 内部已 unlink 半成品；此处 delete 幂等兼做跨后端保险
+            await storage.delete(key)
+            raise KbError(f"文件超过大小上限（{max_bytes} 字节）", code=413)
+        except Exception as exc:  # noqa: BLE001 - 落盘失败清理半成品并向用户报错
+            await storage.delete(key)
+            raise KbError("文件存储失败", code=500) from exc
+
         doc = KbDocument(
             kb_id=kb_id,
             name=name,
             file_type=file_type,
-            file_size=file_size,
-            file_hash=file_hash,
-            # 存储 key 由服务端生成，防客户端路径注入；文件实体在步骤 3 上传接口落位
-            file_path=f"kb/{kb_id}/{uuid.uuid4().hex}/{name}",
+            file_size=size,
+            file_hash=digest.hexdigest(),
+            file_path=key,
             create_user_id=user.id,
             create_by=user.username,
         )
@@ -122,7 +158,8 @@ class KnowledgeService:
         try:
             return await self.docs.create(doc)
         except DuplicateRecordError as exc:
-            # 并发下另一请求刚插入同名文档：唯一索引兜底，统一按重名拒绝
+            # 并发同名：唯一索引兜底；删掉刚落的孤儿文件避免脏存
+            await storage.delete(key)
             raise KbError("库内已存在同名文档，请重命名或删除后重新上传", code=409) from exc
 
     async def get_document(self, *, user: User, doc_id: int) -> KbDocument:

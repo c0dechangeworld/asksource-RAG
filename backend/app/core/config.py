@@ -53,6 +53,11 @@ class Settings(BaseSettings):
     storage_backend: str = "local"          # local | oss（后续）；决定 app/core/file_store 的实现
     upload_dir: str = "./data/uploads"      # local 后端根目录；相对路径按 BASE_DIR 解析，容器内为 /app/data/uploads
 
+    # --- 上传防护（单文件大小上限 + 扩展名白名单）---
+    upload_max_bytes: int = 50 * 1024 * 1024  # 单文件上限(字节)；0=不限。流式累计超限即中断并清理半成品
+    # 逗号分隔、小写去点；解析见 allowed_extension_set。空串=不设限(放行所有已派生类型)。
+    upload_allowed_extensions: str = "pdf,doc,docx,ppt,pptx,xls,xlsx,csv,tsv,txt,md,html,htm,json"
+
     @field_validator("log_dir", mode="after")
     @classmethod
     def _resolve_log_dir(cls, v: str) -> str:
@@ -73,6 +78,15 @@ class Settings(BaseSettings):
         """相对路径统一按 BASE_DIR 解析，兼容从项目根或 backend/ 启动。"""
         p = Path(v)
         return str(p if p.is_absolute() else BASE_DIR / p)
+
+    @property
+    def allowed_extension_set(self) -> frozenset[str]:
+        """把逗号分隔的白名单解析为 frozenset(小写、去点)；空项过滤。空串→空集(调用方视为不设限)。"""
+        return frozenset(
+            x.strip().lower().lstrip(".")
+            for x in self.upload_allowed_extensions.split(",")
+            if x.strip()
+        )
 
     @field_validator("milvus_uri", mode="after")
     @classmethod
