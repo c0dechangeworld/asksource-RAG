@@ -182,7 +182,7 @@ async def upload_document(
         await file.close()
     # 首次有文档入库：提交后懒建 collection（幂等·尽力而为；写向量阶段会再兜底）
     background_tasks.add_task(ensure_collection_for_kb, kb_id)
-    # payload.immediate_index 预留：待解析/切分/嵌入流水线接入后，True 走同步入库、False 走后台作业
+    # payload.immediate_index 预留：待流水线接入后，True 传请求会话同步跑 ingest_document_pipeline；False post-commit 后台跑
     return DocumentOut.model_validate(doc)
 
 
@@ -214,6 +214,18 @@ async def rename_document(
     except KbError as exc:
         raise _to_http(exc) from exc
     return DocumentOut.model_validate(doc)
+
+
+@router.post(
+    "/documents/{doc_id}/ingest",
+    response_model=DocumentOut,
+    status_code=status.HTTP_202_ACCEPTED,
+    summary="摄取文档（解析→切分→嵌入→入库；流水线待实现）",
+)
+async def ingest_document(doc_id: int, session: DBSession, current_user: CurrentUser):
+    # 接口契约先行：校验文档归属 → 幂等置 pending → 复用通用作业入口 ingest_document_pipeline → 返回快照(202)。
+    # 具体逻辑待 app/services/document_processor 各阶段落地后填充，当前仅占位。
+    raise HTTPException(status_code=501, detail="文档摄取流水线尚未实现")
 
 
 @router.delete(

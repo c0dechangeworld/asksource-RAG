@@ -14,3 +14,9 @@ alembic>=1.15,<2.0
 pymilvus>=2.5,<3.0
 # 本地轻量引擎（lite 文件模式）；生产切 Standalone 时可不装
 milvus-lite>=3.0,<4.0
+# DOCX 解析（DocumentParser 的 docx 实现）
+python-docx>=1.1,<2.0
+# PPTX 解析（DocumentParser 的 pptx 实现）
+python-pptx>=1.0,<2.0
+# XLSX 解析（DocumentParser 的 xlsx 实现）
+openpyxl>=3.1,<4.0
