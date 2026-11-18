@@ -1,14 +1,20 @@
-"""解析器共用工具：文本解码、表格网格渲染与分窗、标题栈拼路径。
+"""解析器共用工具：文本解码、表格网格渲染与分窗、标题规范化、标题栈拼路径。
 
 多种格式在这些原语上是一致的（Markdown 表渲染、大表分窗、由标题层级拼 section_path），
 集中在此避免各解析器重复实现。ParsedBlock/BlockKind 从 services 的 DTO 引入。
 """
 from __future__ import annotations
 
+import re
+
 from app.services.document_processor import BlockKind, ParsedBlock
 
 # 依次尝试的编码；latin-1 永不失败，作最终兜底（虽可能乱码但不抛）。
 _ENCODINGS = ("utf-8-sig", "utf-8", "gb18030", "big5", "latin-1")
+
+# section_path 层级分隔符：解析层用 join_path 把标题栈拼成路径，切分层按首段判章级边界——
+# 两侧共用的格式约定，单一事实源（见 core/splitters/heading_aware._chapter_of）。
+PATH_SEP = " > "
 
 
 def decode_text(raw: bytes) -> str:
@@ -79,13 +85,32 @@ def push_heading(stack: list[tuple[int, str]], level: int, text: str) -> None:
 
 
 def join_path(stack: list[tuple[int, str]]) -> str | None:
-    return " > ".join(text for _, text in stack) or None
+    return PATH_SEP.join(text for _, text in stack) or None
+
+
+# 成对加粗标记：源文档常把标题写成 `#### **2.2** 编号列表`，星号会原样进标题栈并
+# 被 join_path 拼进 section_path——而 section_path 还会上 chunk 正文首行（prepend）与
+# 面包屑行，等于把排版噪声写进嵌入文本。故在入栈前剥成对 **。
+_BOLD_PAIR = re.compile(r"\*\*(.+?)\*\*")
+
+
+def clean_heading_text(text: str) -> str:
+    """标题文本规范化：剥成对 `**` 加粗标记 + 折叠多余空格（md 行解析单一出口）。
+
+    只碰成对 `**`：单个 `*`（斜体、乘号 a*b）与 `__`（可能是 `__init__` 标识符）
+    一律不动——宁留噪声也不吃掉真字符。`***x***` 这类嵌套情形剥外层后剩 `*x*`，
+    归入“单星不动”一类。正文（段落/列表/表单元格）不走本函数，行内标记照旧原样保留。
+    """
+    stripped = _BOLD_PAIR.sub(r"\1", text)
+    return re.sub(r" {2,}", " ", stripped).strip()
 
 
 __all__ = [
+    "PATH_SEP",
     "decode_text",
     "to_markdown_table",
     "table_blocks_from_grid",
     "push_heading",
     "join_path",
+    "clean_heading_text",
 ]

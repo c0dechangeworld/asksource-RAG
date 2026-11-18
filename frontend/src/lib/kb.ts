@@ -7,12 +7,22 @@ import { createApiClient } from '@/lib/http'
 
 const kbClient = createApiClient('/api/kb/v1')
 
+/** 知识库可见性：后端枚举 private/team/public（跨用户可见链路未打通前仅Owner可访问） */
+export type KbVisibility = 'private' | 'team' | 'public'
+
+/** 可见性中文文案（共享弹窗与列表徽标共用） */
+export const VISIBILITY_LABELS: Record<KbVisibility, string> = {
+  private: '私有',
+  team: '团队可见',
+  public: '公开',
+}
+
 /** 对应后端 KnowledgeBaseOut（datetime 字段以 ISO 字符串过界） */
 export interface KnowledgeBase {
   id: number
   name: string
   description: string | null
-  visibility: string
+  visibility: KbVisibility
   embedding_model: string
   embedding_dim: number
   status: string
@@ -61,6 +71,17 @@ export function createKnowledgeBase(input: {
   })
 }
 
+/** 更新知识库（只传需要改的字段）：PATCH /bases/{kb_id}；同名 409，非法 visibility 422 */
+export function updateKnowledgeBase(
+  id: number,
+  input: { name?: string; description?: string | null; visibility?: KbVisibility },
+): Promise<KnowledgeBase> {
+  return kbClient.request<KnowledgeBase>(`/bases/${id}`, {
+    method: 'PATCH',
+    body: JSON.stringify(input),
+  })
+}
+
 /**
  * 上传文档：multipart 提交到 /bases/{kb_id}/documents/upload，成功返回 pending 文档(202)。
  * file 为唯一文件字段；immediate_index 固定 false（同步入库流水线未接）。
@@ -74,4 +95,20 @@ export function uploadDocument(kbId: number, file: File): Promise<KbDocument> {
     method: 'POST',
     body: form,
   })
+}
+
+/**
+ * 删除库内文档（软删，级联切片）：DELETE /documents/{doc_id}，成功返回 {detail}。
+ * 后端在响应发出后才 commit，紧随其后的列表重拉可能仍读到旧行，调用方应乐观移除。
+ */
+export function deleteDocument(docId: number): Promise<{ detail: string }> {
+  return kbClient.request<{ detail: string }>(`/documents/${docId}`, { method: 'DELETE' })
+}
+
+/**
+ * 触发单文档摄取（解析→切分→嵌入→入库）：POST /documents/{doc_id}/ingest，202 返回文档快照。
+ * 后端流水线尚未接通时返回 501，detail 已由 http 抛出为 Error.message，调用方 Toast 透出即可。
+ */
+export function ingestDocument(docId: number): Promise<KbDocument> {
+  return kbClient.request<KbDocument>(`/documents/${docId}/ingest`, { method: 'POST' })
 }

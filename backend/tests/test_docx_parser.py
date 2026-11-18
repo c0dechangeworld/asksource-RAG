@@ -165,7 +165,7 @@ def test_list_paragraphs_recognized():
 def test_get_parser_factory_dispatch():
     assert isinstance(get_parser("docx"), DocxParser)
     with pytest.raises(ValueError):
-        get_parser("pdf")  # 未实现类型应显式报错，而非静默返回空
+        get_parser("epub")  # 未实现类型应显式报错，而非静默返回空（pdf 已落地，见 test_pdf_parser）
 
 
 def test_legacy_formats_prompt_conversion():

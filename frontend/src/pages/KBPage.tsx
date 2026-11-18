@@ -2,12 +2,14 @@
  * 知识库页：展示"我的知识库"列表 + 新建入口。
  * 新建走弹窗（KbFormModal）；成功后关弹窗、乐观前置新库到列表并弹 Toast。
  * 列表接口 GET /api/kb/v1/bases；创建 POST 同名返回 409（弹窗内就地提示）。
+ * 「共享」弹可见性选择对话框（KbShareModal），PATCH /bases/{id} 真实提交 visibility。
  */
 import { useCallback, useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { listKnowledgeBases } from '@/lib/kb'
-import type { KnowledgeBase } from '@/lib/kb'
+import { listKnowledgeBases, VISIBILITY_LABELS } from '@/lib/kb'
+import type { KbVisibility, KnowledgeBase } from '@/lib/kb'
 import KbFormModal from '@/components/kb/KbFormModal'
+import KbShareModal from '@/components/kb/KbShareModal'
 import Toast from '@/components/ui/Toast'
 import type { ToastTone } from '@/components/ui/Toast'
 
@@ -27,6 +29,8 @@ export default function KBPage() {
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState('')
   const [modalOpen, setModalOpen] = useState(false)
+  // 共享弹窗的目标库；null = 关闭
+  const [shareTarget, setShareTarget] = useState<KnowledgeBase | null>(null)
   const [toast, setToast] = useState<ToastState | null>(null)
 
   const refresh = useCallback(async () => {
@@ -49,6 +53,31 @@ export default function KBPage() {
     setModalOpen(false)
     setKbs((prev) => [kb, ...prev]) // 乐观前置，避免整表刷新闪烁
     setToast({ message: `知识库「${kb.name}」创建成功`, tone: 'success' })
+  }
+
+  /** 打开共享弹窗。卡片整体 role=button，须截住 click 冒泡，否则误跳详情页 */
+  function handleShare(e: React.MouseEvent, kb: KnowledgeBase) {
+    e.stopPropagation()
+    setShareTarget(kb)
+  }
+
+  /** 共享提交成功：用后端快照替换对应项（徽标随之刷新） */
+  function handleShareUpdated(updated: KnowledgeBase) {
+    setKbs((prev) => prev.map((k) => (k.id === updated.id ? updated : k)))
+    setShareTarget(null)
+    setToast({
+      message: `知识库「${updated.name}」已设为${VISIBILITY_LABELS[updated.visibility]}`,
+      tone: 'success',
+    })
+  }
+
+  /** 键盘直达卡片时 Enter/空格会同时触发按钮 keydown 冒泡；在卡片层统一拦来自按钮的冒泡 */
+  function cardKeyDown(e: React.KeyboardEvent, kb: KnowledgeBase) {
+    if ((e.target as HTMLElement).closest('button')) return // 按钮自己的事件不触发导航
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault()
+      navigate(`/kb/${kb.id}`)
+    }
   }
 
   return (
@@ -102,21 +131,24 @@ export default function KBPage() {
                 role="button"
                 tabIndex={0}
                 onClick={() => navigate(`/kb/${kb.id}`)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' || e.key === ' ') {
-                    e.preventDefault()
-                    navigate(`/kb/${kb.id}`)
-                  }
-                }}
+                onKeyDown={(e) => cardKeyDown(e, kb)}
                 className="flex cursor-pointer flex-col rounded-xl border border-gray-200 bg-white p-4 shadow-sm outline-none transition hover:shadow-md focus-visible:ring-2 focus-visible:ring-indigo-400"
               >
                 <div className="flex items-start justify-between gap-2">
                   <h3 className="truncate text-base font-medium text-gray-900" title={kb.name}>
                     {kb.name}
                   </h3>
-                  <span className="shrink-0 rounded-full bg-gray-100 px-2 py-0.5 text-xs text-gray-500">
-                    {kb.status}
-                  </span>
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    {/* 非私有时提示共享状态；private 不占位 */}
+                    {kb.visibility !== 'private' && (
+                      <span className="rounded-full bg-indigo-50 px-2 py-0.5 text-xs text-indigo-600">
+                        {VISIBILITY_LABELS[kb.visibility as KbVisibility] ?? kb.visibility}
+                      </span>
+                    )}
+                    <span className="rounded-full bg-gray-100 px-2 py-0.5 text-xs text-gray-500">
+                      {kb.status}
+                    </span>
+                  </div>
                 </div>
                 <p className="mt-1.5 line-clamp-2 min-h-[2.5rem] text-sm text-gray-500">
                   {kb.description || '暂无描述'}
@@ -125,6 +157,14 @@ export default function KBPage() {
                   <span>维度 {kb.embedding_dim}</span>
                   <span title={kb.create_time}>{formatDate(kb.create_time)}</span>
                 </div>
+                {/* 共享入口：弹可见性选择对话框，真实 PATCH 提交；onClick 拦冒泡防误触卡片导航 */}
+                <button
+                  type="button"
+                  onClick={(e) => handleShare(e, kb)}
+                  className="mt-2.5 self-start rounded-md border border-indigo-200 px-2.5 py-1 text-xs font-medium text-indigo-600 transition hover:bg-indigo-50"
+                >
+                  共享
+                </button>
               </li>
             ))}
           </ul>
@@ -132,6 +172,13 @@ export default function KBPage() {
       </div>
 
       <KbFormModal open={modalOpen} onClose={() => setModalOpen(false)} onCreated={handleCreated} />
+
+      <KbShareModal
+        open={shareTarget !== null}
+        kb={shareTarget}
+        onClose={() => setShareTarget(null)}
+        onUpdated={handleShareUpdated}
+      />
 
       {toast && (
         <Toast message={toast.message} tone={toast.tone} onDismiss={() => setToast(null)} />

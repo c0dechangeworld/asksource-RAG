@@ -3,17 +3,20 @@
  * 数据来自 GET /api/kb/v1/bases/{id} 与 GET /api/kb/v1/bases/{id}/documents；
  * 非本人库(403)/不存在(404) 由 http 抛出后在页面内提示。
  * 「上传文档」为真实上传：选文件即 POST /api/kb/v1/bases/{id}/documents/upload（multipart），成功后刷新文档列表。
+ * 文档行操作：摄取 POST /documents/{id}/ingest（流水线未接时 501，Toast 透出 detail）；删除 DELETE /documents/{id}（乐观移除行）。
  */
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { ChangeEvent, ReactNode } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
-import { getKnowledgeBase, listDocuments, uploadDocument } from '@/lib/kb'
+import { deleteDocument, getKnowledgeBase, ingestDocument, listDocuments, uploadDocument } from '@/lib/kb'
 import type { KbDocument, KnowledgeBase } from '@/lib/kb'
 import Toast from '@/components/ui/Toast'
 
 function formatDate(iso: string): string {
   const d = new Date(iso)
-  return Number.isNaN(d.getTime()) ? '—' : d.toLocaleString()
+  if (Number.isNaN(d.getTime())) return '—'
+  // 列表列用短格式（省 ~50px 宽），完整时间放单元格 title
+  return `${d.toLocaleDateString()} ${d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`
 }
 
 /** 字节数转可读大小：B / KB / MB / GB，保留一位小数 */
@@ -28,6 +31,9 @@ function formatBytes(n: number): string {
   }
   return `${i === 0 ? val : val.toFixed(1)} ${units[i]}`
 }
+
+/** 处理进行中的中间态：此期间禁用摄取/删除，避免并发重处理或边删边写 */
+const IN_FLIGHT_STATUSES = new Set(['parsing', 'chunking', 'embedding'])
 
 /** 元信息行：左标签右值，值缺省显示占位破折号 */
 function Field({ label, children }: { label: string; children?: ReactNode }) {
@@ -50,6 +56,8 @@ export default function KBDetailPage() {
   const [error, setError] = useState('')
   const [toast, setToast] = useState<{ message: string; tone: 'success' | 'error' } | null>(null)
   const [uploading, setUploading] = useState(false)
+  // 每行在途操作（docId → 动作）：只禁用当前按钮，不阻塞其它行
+  const [busyMap, setBusyMap] = useState<Record<number, 'ingest' | 'delete' | undefined>>({})
   const fileInputRef = useRef<HTMLInputElement>(null)
   // 左栏（库信息）开关：仅桌面生效（收起时仅 lg+ 隐藏，窄屏恒显，避免移动端无法重开）
   const [infoOpen, setInfoOpen] = useState(true)
@@ -99,6 +107,35 @@ export default function KBDetailPage() {
     },
     [kbId],
   )
+
+  /** 摄取：202 返回文档快照替换对应行；失败（含流水线未接的 501）Toast 透出后端 detail */
+  const onIngest = useCallback(async (doc: KbDocument) => {
+    setBusyMap((m) => ({ ...m, [doc.id]: 'ingest' }))
+    try {
+      const updated = await ingestDocument(doc.id)
+      setDocs((prev) => prev.map((d) => (d.id === doc.id ? updated : d)))
+      setToast({ message: `已提交摄取：${doc.name}`, tone: 'success' })
+    } catch (err) {
+      setToast({ message: err instanceof Error ? err.message : '摄取失败', tone: 'error' })
+    } finally {
+      setBusyMap((m) => ({ ...m, [doc.id]: undefined }))
+    }
+  }, [])
+
+  /** 删除：二次确认后软删；后端响应后才 commit，重拉会读到旧行，故乐观移除而非 load() */
+  const onDelete = useCallback(async (doc: KbDocument) => {
+    if (!window.confirm(`确定删除「${doc.name}」？库内切片将一并删除，需重新上传才能恢复`)) return
+    setBusyMap((m) => ({ ...m, [doc.id]: 'delete' }))
+    try {
+      await deleteDocument(doc.id)
+      setDocs((prev) => prev.filter((d) => d.id !== doc.id))
+      setToast({ message: `已删除：${doc.name}`, tone: 'success' })
+    } catch (err) {
+      setToast({ message: err instanceof Error ? err.message : '删除失败', tone: 'error' })
+    } finally {
+      setBusyMap((m) => ({ ...m, [doc.id]: undefined }))
+    }
+  }, [])
 
   return (
     <div className="mx-auto w-full max-w-6xl p-6">
@@ -188,27 +225,33 @@ export default function KBDetailPage() {
               </div>
             ) : (
               <div className="mt-4 overflow-x-auto rounded-lg border border-gray-200">
-                <table className="w-full text-left text-sm">
-                  <thead className="border-b border-gray-200 bg-gray-50 text-xs uppercase text-gray-500">
+                {/* border-separate + spacing-0：视觉效果同 collapse，但 cell 级 sticky 在全部浏览器才生效（collapse 下 Safari/旧 Chrome 不支持）；行分隔线因此落在 td 上 */}
+                <table className="w-full border-separate border-spacing-0 text-left text-sm">
+                  <thead className="bg-gray-50 text-xs uppercase text-gray-500">
                     <tr>
-                      <th className="px-4 py-3 font-medium">名称</th>
-                      <th className="px-4 py-3 font-medium">类型</th>
-                      <th className="px-4 py-3 font-medium">大小</th>
-                      <th className="px-4 py-3 font-medium">切片数</th>
-                      <th className="px-4 py-3 font-medium">状态</th>
-                      <th className="px-4 py-3 font-medium">创建时间</th>
+                      <th className="border-b border-gray-200 px-3 py-3 font-medium">名称</th>
+                      <th className="hidden border-b border-gray-200 px-3 py-3 font-medium md:table-cell">类型</th>
+                      <th className="hidden border-b border-gray-200 px-3 py-3 font-medium lg:table-cell">大小</th>
+                      <th className="hidden border-b border-gray-200 px-3 py-3 font-medium lg:table-cell">切片数</th>
+                      <th className="border-b border-gray-200 px-3 py-3 font-medium">状态</th>
+                      <th className="hidden border-b border-gray-200 px-3 py-3 font-medium xl:table-cell">创建时间</th>
+                      {/* 操作列吸附右侧：窄屏下表格横向滚动也不遮挡按钮（sticky 需自带背景遮住滑过的列） */}
+                      <th className="sticky right-0 z-10 border-b border-gray-200 bg-gray-50 px-3 py-3 font-medium">操作</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-gray-100">
+                  <tbody>
                     {docs.map((doc) => (
-                      <tr key={doc.id} className="transition hover:bg-gray-50">
-                        <td className="max-w-[16rem] truncate px-4 py-3 text-gray-900" title={doc.name}>
+                      <tr
+                        key={doc.id}
+                        className="group transition hover:bg-gray-50 [&>td]:border-t [&>td]:border-gray-100"
+                      >
+                        <td className="max-w-[12rem] truncate px-3 py-3 text-gray-900" title={doc.name}>
                           {doc.name}
                         </td>
-                        <td className="px-4 py-3 text-gray-500">{doc.file_type}</td>
-                        <td className="px-4 py-3 text-gray-500">{formatBytes(doc.file_size)}</td>
-                        <td className="px-4 py-3 text-gray-500">{doc.chunk_count}</td>
-                        <td className="px-4 py-3">
+                        <td className="hidden px-3 py-3 text-gray-500 md:table-cell">{doc.file_type}</td>
+                        <td className="hidden px-3 py-3 text-gray-500 lg:table-cell">{formatBytes(doc.file_size)}</td>
+                        <td className="hidden px-3 py-3 text-gray-500 lg:table-cell">{doc.chunk_count}</td>
+                        <td className="px-3 py-3">
                           <span
                             className="rounded-full bg-gray-100 px-2 py-0.5 text-xs text-gray-500"
                             title={doc.error_message || undefined}
@@ -216,8 +259,36 @@ export default function KBDetailPage() {
                             {doc.status}
                           </span>
                         </td>
-                        <td className="whitespace-nowrap px-4 py-3 text-gray-400" title={doc.create_time}>
+                        <td className="hidden whitespace-nowrap px-3 py-3 text-gray-400 xl:table-cell" title={doc.create_time}>
                           {formatDate(doc.create_time)}
+                        </td>
+                        <td className="sticky right-0 z-10 border-l border-gray-100 bg-white px-3 py-3 group-hover:bg-gray-50">
+                          {(() => {
+                            const busy = busyMap[doc.id]
+                            const inFlight = IN_FLIGHT_STATUSES.has(doc.status)
+                            return (
+                              <div className="flex items-center gap-2 whitespace-nowrap">
+                                <button
+                                  type="button"
+                                  disabled={busy !== undefined || inFlight}
+                                  onClick={() => void onIngest(doc)}
+                                  className="rounded-md border border-indigo-200 px-2.5 py-1 text-xs font-medium text-indigo-600 transition hover:bg-indigo-50 disabled:cursor-not-allowed disabled:opacity-50"
+                                  title={inFlight ? '处理中，暂不可重复摄取' : '解析→切分→嵌入→入库'}
+                                >
+                                  {busy === 'ingest' ? '提交中…' : '摄取'}
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={busy !== undefined || inFlight}
+                                  onClick={() => void onDelete(doc)}
+                                  className="rounded-md border border-red-200 px-2.5 py-1 text-xs font-medium text-red-600 transition hover:bg-red-50 disabled:cursor-not-allowed disabled:opacity-50"
+                                  title={inFlight ? '处理中，暂不可删除' : '删除文档及其切片'}
+                                >
+                                  {busy === 'delete' ? '删除中…' : '删除'}
+                                </button>
+                              </div>
+                            )
+                          })()}
                         </td>
                       </tr>
                     ))}

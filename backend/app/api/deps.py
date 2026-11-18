@@ -52,3 +52,20 @@ async def get_current_user(
 
 
 CurrentUser = Annotated[User, Depends(get_current_user)]
+
+
+async def require_superuser(user: CurrentUser) -> User:
+    """超管门禁：在 get_current_user 之上追加 is_superuser 校验，失败抛 403。
+
+    平台级写操作（系统设置/密钥管理）统一挂本依赖；is_superuser 无自助升级接口，
+    仅数据库字段控制，故这里不再叠加二级角色表。
+    """
+    if not user.is_superuser:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="仅超级管理员可执行此操作",
+        )
+    return user
+
+
+SuperUser = Annotated[User, Depends(require_superuser)]

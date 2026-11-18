@@ -5,6 +5,7 @@
 - 懒建(B)：ensure_collection 幂等，由"首次有文档入库/写向量前"调用；建库本身不触碰 Milvus。
 - 物理 drop(决策③)：删库即 drop_collection 回收向量空间(与 MySQL 软删并存：元数据留、向量走)。
 - 降级：MILVUS_URI 为空 → 视为向量层未启用，所有操作优雅 no-op，保证纯 MySQL 开发链路可跑。
+- 后端形态：Milvus Standalone（独立服务器），URI 必为 http(s)://；无 milvus-lite（已下线）。
 
 每库 schema 一致，dim 取建库时固化的 knowledge_bases.embedding_dim：
 - chunk_id INT64 主键：直接复用 kb_chunks.id，故 MySQL 侧 vector_id 退化为"是否已入库"标志位
@@ -17,9 +18,7 @@ run_in_threadpool 调度，避免阻塞事件循环。
 from __future__ import annotations
 
 import logging
-import os
 import threading
-from pathlib import Path
 
 from app.core.config import settings
 
@@ -42,13 +41,6 @@ def collection_name(kb_id: int) -> str:
     return f"{settings.milvus_collection_prefix}{kb_id}"
 
 
-def _ensure_local_dir(uri: str) -> None:
-    """milvus-lite 文件库需父目录存在(MilvusClient 不自动建目录)；http URI 跳过。"""
-    if uri.startswith(("http://", "https://")):
-        return
-    Path(uri).parent.mkdir(parents=True, exist_ok=True)
-
-
 def _get_client():
     """懒加载单例 MilvusClient；未启用返回 None。双重检查加锁防并发重复建连。"""
     global _client
@@ -57,21 +49,16 @@ def _get_client():
     if _client is None:
         with _lock:
             if _client is None:
-                # 规避 pymilvus 全局初始化陷阱：它 import 时会 load_dotenv() 将 .env 里的
-                # MILVUS_URI 当作默认 http 连接去解析，lite 文件路径(非 http)会抛 Illegal uri。
-                # 我们从不使用该默认连接(始终显式给 MilvusClient 传 uri)，故对非 http 值先占位清空。
-                if not settings.milvus_uri.startswith(("http://", "https://")):
-                    os.environ["MILVUS_URI"] = ""
                 # 延迟导入：未启用向量层时完全不加载 pymilvus，保持轻量启动
+                # （注：pymilvus import 时会 load_dotenv 把 MILVUS_URI 当默认 http 连接解析；
+                #   现在 URI 只会是合法的 http(s):// 形态，不再有 lite 文件路径抛 Illegal uri 的问题）
                 from pymilvus import MilvusClient
 
-                uri = settings.milvus_uri
-                _ensure_local_dir(uri)
-                kwargs: dict[str, str] = {"uri": uri}
+                kwargs: dict[str, str] = {"uri": settings.milvus_uri}
                 if settings.milvus_token:
                     kwargs["token"] = settings.milvus_token
                 _client = MilvusClient(**kwargs)
-                logger.info("Milvus 客户端已连接: %s", uri)
+                logger.info("Milvus 客户端已连接: %s", settings.milvus_uri)
     return _client
 
 
@@ -111,3 +98,39 @@ def drop_collection(kb_id: int) -> None:
         return
     client.drop_collection(name)
     logger.info("已删除 collection：%s", name)
+
+
+def insert_vectors(kb_id: int, rows: list[dict]) -> None:
+    """批量写入实体并 flush（保证写后即可检索）。同步阻塞。
+
+    rows 由调用方按 schema 构造：{"chunk_id": int, "doc_id": int, "vector": list[float]}
+    ——chunk_id 直接复用 kb_chunks.id（主键非自增，见模块 docstring）。
+    未启用向量层或 rows 为空 → no-op；写入失败抛 VectorStoreError（编排层负责清理与置 failed）。
+    """
+    client = _get_client()
+    if client is None or not rows:
+        return
+    name = collection_name(kb_id)
+    try:
+        client.insert(name, rows)
+        # server 侧显式 flush：Milvus 默认周期性落盘，不 flush 则新向量短时间查不到
+        client.flush(name)
+    except Exception as exc:
+        raise VectorStoreError(f"写入向量到 collection {name} 失败: {exc}") from exc
+
+
+def delete_by_doc(kb_id: int, document_id: int) -> None:
+    """按 doc_id 标量删除该文档向量（删文档/重处理前置动作）。同步阻塞。
+
+    未启用或 collection 不存在 → 静默（幂等，与契约“缺失即静默”一致）。
+    """
+    client = _get_client()
+    if client is None:
+        return
+    name = collection_name(kb_id)
+    if not client.has_collection(name):
+        return
+    try:
+        client.delete(name, filter=f"doc_id == {document_id}")
+    except Exception as exc:
+        raise VectorStoreError(f"清理 collection {name} 中 doc_id={document_id} 向量失败: {exc}") from exc

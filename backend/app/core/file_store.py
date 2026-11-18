@@ -114,6 +114,13 @@ class LocalStorage(FileStorage):
                 path.unlink()
             except FileNotFoundError:
                 pass
+            else:
+                # key 布局 kb/{kb_id}/{uuid}/{name}：一文档一目录，文件删后父目录永不复用，
+                # 顺手回收；非空/无权限等 OSError 忽略（不影响删除幂等语义）
+                try:
+                    path.parent.rmdir()
+                except OSError:
+                    pass
 
         await run_in_threadpool(_rm)
 

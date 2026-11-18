@@ -14,7 +14,7 @@ export default function Sidebar({ collapsed }: Props) {
   return (
     <aside
       className={`flex shrink-0 flex-col border-r border-gray-200 bg-gray-50 transition-[width] duration-200 ${
-        collapsed ? 'w-16' : 'w-56'
+        collapsed ? 'w-16' : 'w-44'
       }`}
     >
       <nav className="flex-1 overflow-y-auto py-3">

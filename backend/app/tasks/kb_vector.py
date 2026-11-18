@@ -41,3 +41,16 @@ async def drop_collection_for_kb(kb_id: int) -> None:
         await run_in_threadpool(vector_store.drop_collection, kb_id)
     except Exception:  # noqa: BLE001 - 删除向量失败仅告警，交由对账/重试兜底
         logger.exception("删除 collection 失败 kb_id=%s", kb_id)
+
+
+async def delete_vectors_for_doc(kb_id: int, document_id: int) -> None:
+    """按文档清向量（删文档时触发）：与删库同款 post-commit 尽力而为。
+
+    collection 不存在/向量层未启用 → delete_by_doc 内部静默（幂等）；失败只告警，
+    孤儿向量不碍正确性（检索按 MySQL del_flag 过滤），留容量对账时清。"""
+    if not vector_store.is_enabled():
+        return
+    try:
+        await run_in_threadpool(vector_store.delete_by_doc, kb_id, document_id)
+    except Exception:  # noqa: BLE001 - 向量清理失败仅告警，绝不拖已提交的删除
+        logger.exception("清理文档向量失败 kb_id=%s doc_id=%s", kb_id, document_id)

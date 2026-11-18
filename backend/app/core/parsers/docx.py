@@ -22,7 +22,7 @@ from docx.oxml.ns import qn
 from docx.table import Table
 from docx.text.paragraph import Paragraph
 
-from app.core.parsers._util import to_markdown_table as _to_markdown_table
+from app.core.parsers._util import PATH_SEP, to_markdown_table as _to_markdown_table
 from app.services.document_processor import (
     BlockKind,
     DocumentParser,
@@ -121,4 +121,4 @@ def _push_heading(stack: list[tuple[int, str]], level: int, text: str) -> None:
 
 
 def _join(stack: list[tuple[int, str]]) -> str | None:
-    return " > ".join(text for _, text in stack) or None
+    return PATH_SEP.join(text for _, text in stack) or None

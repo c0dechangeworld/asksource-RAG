@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import uuid
 from collections.abc import AsyncIterator
 
@@ -20,6 +21,8 @@ from app.repositories.kb_repo import (
 from app.repositories.base import DuplicateRecordError
 from app.schemas.knowledge import ALLOWED_EMBEDDING_MODELS
 
+logger = logging.getLogger(__name__)
+
 
 class KbError(Exception):
     """知识库业务错误，与 AuthError 同构（routes 层转 HTTPException）。"""
@@ -32,6 +35,11 @@ class KbError(Exception):
 
 class _UploadTooLarge(Exception):
     """流式落盘累计字节超 upload_max_bytes：仅用于中断 save 并触发半成品清理，不外泄。"""
+
+
+# 处理流水线在途状态集：摄取互斥（prepare_ingest）与删除互斥（delete_kb/delete_document）共用——
+# 删除会真删上传文件，在途流水线读到一半文件没了会莫名转 failed，故一律拦 409。
+_IN_FLIGHT = {DocStatus.PARSING, DocStatus.CHUNKING, DocStatus.EMBEDDING}
 
 
 def _format_size_limit(n_bytes: int) -> str:
@@ -76,7 +84,13 @@ class KnowledgeService:
         return await self._get_owned_kb(user, kb_id)
 
     async def update_kb(
-        self, *, user: User, kb_id: int, name: str | None, description: str | None
+        self,
+        *,
+        user: User,
+        kb_id: int,
+        name: str | None,
+        description: str | None,
+        visibility: str | None = None,
     ) -> KnowledgeBase:
         kb = await self._get_owned_kb(user, kb_id)
         if name is not None and name != kb.name:
@@ -85,6 +99,9 @@ class KnowledgeService:
             kb.name = name
         if description is not None:
             kb.description = description
+        # 枚举合法性已由 schema 层 validator 拦截，这里直接赋值；跨用户可见链路未打通前仅落字段
+        if visibility is not None:
+            kb.visibility = visibility
         self._touch(kb, user)
         try:
             await self.kbs.flush()
@@ -94,12 +111,18 @@ class KnowledgeService:
         return kb
 
     async def delete_kb(self, *, user: User, kb_id: int) -> None:
-        """软删整库：库 → 文档 → 切片逐层标记 del_flag。"""
+        """软删整库：库 → 文档 → 切片逐层标记 del_flag，并同步清理落盘的上传文件。"""
         kb = await self._get_owned_kb(user, kb_id)
+        docs = await self.docs.list_by_kb(kb.id)
+        if any(d.status in _IN_FLIGHT for d in docs):
+            raise KbError("库内存在处理中的文档，请待其完成后重试删除", code=409)
+        # 文件 key 必须在软删前采集：list_by_kb 带 del_flag 过滤，删后就数不到了
+        keys = [d.file_path for d in docs if d.file_path]
         await self.chunks.soft_delete_by_kb(kb.id)
         await self.docs.soft_delete_all(kb_id=kb.id)
         self._touch(kb, user)
         await self.kbs.soft_delete(kb)
+        await self._remove_files(keys)
 
     # ==================== 文档 ====================
     async def list_documents(self, *, user: User, kb_id: int) -> list[KbDocument]:
@@ -177,6 +200,21 @@ class KnowledgeService:
         await self._get_owned_kb(user, doc.kb_id)
         return doc
 
+    async def prepare_ingest(self, *, user: User, doc_id: int) -> KbDocument:
+        """摄取端点入口：验归属 → 拒在途 → 复位 pending，返回快照供路由直出。
+
+        真正的流水线由路由在响应提交后交给后台作业（ingest_document_pipeline），
+        此处只把文档推进到可作业起点；重复摄取靠"在途 409 + 作业内中间态互斥"双层防护。
+        """
+        doc = await self.get_document(user=user, doc_id=doc_id)
+        if doc.status in _IN_FLIGHT:
+            raise KbError("文档正在处理中，请稍后再试", code=409)
+        self._reset_processing(doc)
+        self._touch(doc, user)
+        await self.docs.flush()
+        await self._session.refresh(doc)
+        return doc
+
     async def rename_document(self, *, user: User, doc_id: int, name: str) -> KbDocument:
         doc = await self.get_document(user=user, doc_id=doc_id)
         if name != doc.name and await self.docs.get_by_kb_and_name(doc.kb_id, name) is not None:
@@ -190,11 +228,31 @@ class KnowledgeService:
         await self._session.refresh(doc)
         return doc
 
-    async def delete_document(self, *, user: User, doc_id: int) -> None:
+    async def delete_document(self, *, user: User, doc_id: int) -> KbDocument:
+        """软删文档（级联切片）+ 清上传文件；在途拒删，向量由路由后台任务异步清。"""
         doc = await self.get_document(user=user, doc_id=doc_id)
+        if doc.status in _IN_FLIGHT:
+            raise KbError("文档正在处理中，请稍后再试", code=409)
+        key = doc.file_path
         await self.chunks.soft_delete_by_document(doc.id)
         self._touch(doc, user)
         await self.docs.soft_delete(doc)
+        await self._remove_files([key] if key else [])
+        # 返回被删快照：路由据此投 delete_vectors_for_doc 后台任务（post-commit 清向量）
+        return doc
+
+    @staticmethod
+    async def _remove_files(keys: list[str]) -> None:
+        """软删后同步清理上传实体文件：尽力而为——DB 已提交软删，不因磁盘清理失败把接口报成 500；
+        storage.delete 本身幂等（缺失静默），真 IO 异常留 warning 供人工/后续孤儿文件清理。"""
+        if not keys:
+            return
+        storage = get_storage()
+        for key in keys:
+            try:
+                await storage.delete(key)
+            except Exception:  # noqa: BLE001 - 清理失败不回滚业务删除
+                logger.warning("删除文档后清理上传文件失败（孤儿文件待处理）: %r", key, exc_info=True)
 
     # ==================== 内部 ====================
     async def _get_owned_kb(self, user: User, kb_id: int) -> KnowledgeBase:

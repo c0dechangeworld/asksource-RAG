@@ -1,33 +1,40 @@
-"""文档处理流水线接口定义：解析文档 → 切分文档 → 向量化 → 入库。
+"""文档处理流水线：解析文档 → 切分文档 → 向量化 → 入库（接口契约 + 编排实现）。
 
-本模块**只定义接口契约**（签名 / 类型 / 语义），不含任何具体实现：抽象方法留空、
-具体占位方法一律 `raise NotImplementedError`。待解析器、切分策略、Embedding 客户端、
-向量写入分别落地后填充。
+本模块前半部定义阶段间数据契约与四个可插拔适配器接口（具体实现落 app/core：
+parsers/splitters/embedding/vector_indexer）；后半部 DocumentProcessor/ingest_document_pipeline
+实现**编排与状态流转**：读文件、驱动四阶段、读写 MySQL、异常归置为 failed。
 
 状态机（kb_documents.status，见 models.kb_document.DocStatus）：
     pending → parsing → chunking → embedding → ready
                                     ↘ failed（任一阶段异常）
 四个关键词与状态一一映射：解析=parsing、切分=chunking、向量化=embedding、
 入库=embedding 尾→ready（写入向量库 + 落 kb_chunks 并回填 chunk_count）。
+每阶段流转后立即 commit：后台作业的运行态前端轮询可见，崩溃残留也定得住 failed。
 
 分层约定（与既有 core/services 边界对齐）：
 - 四阶段是**可插拔适配器**（DocumentParser / TextSplitter / Embedder / VectorIndexer），
-  其具体实现宜置于 app/core（与 file_store、vector_store 同级的"外部能力适配层"），
-  本文件仅约定其接口。
-- DocumentProcessor 负责**编排与状态流转**：读文件、驱动四阶段、读写 MySQL
-  （kb_documents / kb_chunks）、异常归置为 failed；通过依赖注入持有上述适配器，便于替换与单测。
+  其具体实现置于 app/core（与 file_store、vector_store 同级的"外部能力适配层"）；
+  装配侧对 core 的 import 一律延迟到函数内，避免载入期环依赖（同 get_parser 模式）。
+- 降级契约（与 vector_store 的"优雅 no-op"同源）：MILVUS_URI 未配置 → 向量层未启用，
+  流水线照跑，只跳嵌入与 Milvus 写（切片落 MySQL、vector_id NULL）；向量层启用但
+  DASHSCOPE_API_KEY 缺失 → 装配期显式报错置 failed，静默不写向量是检索质量陷阱。
 - 触发：两个入口都复用统一作业入口 ingest_document_pipeline（见文末）——
   上传端点 payload.immediate_index=True 传请求会话同步跑；False 与 ingest 端点走 post-commit 后台
   作业（BackgroundTasks / Celery），届时 ingest_document_pipeline 自开独立会话。
 """
 from __future__ import annotations
 
+import logging
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.models.kb_document import DocStatus, KbDocument
+
+logger = logging.getLogger(__name__)
 
 # ==================== 阶段间数据契约 ====================
 # 纯内存 DTO，仅在流水线内部流动，不是 HTTP 请求/响应模型（故不放 schemas）。
@@ -103,6 +110,13 @@ class ChunkDraft:
     char_count: int = 0
     token_count: int = 0
     section_path: str | None = None  # 如 "第三章 > 3.2 运维"
+    # 块内出现的节结构树（由有序去重路径清单按 PATH_SEP 拆段、共享前缀合并）：让引用展示
+    # 按层级看见“本切片涉及哪些小节”，不必自行拼前缀。节点为 {"title": str, "children": [...]}。
+    # 仅护栏放行产生的跨节合并块（≥2 条路径）非空，单节块 None（归因同 headers_all）。
+    section_paths: list[dict[str, Any]] | None = None
+    # 续片标记（表格按行拆 / 超长回退切的第 2..n 片）：与上一片同源同节，引用拼装可
+    # 据此缝合/标注“接上”；常规装箱为 False（跨节合并的信息由 section_paths 承担）。
+    is_continuation: bool = False
     page_start: int | None = None
     page_end: int | None = None
 
@@ -123,6 +137,46 @@ class DocumentParser(ABC):
 
 class LegacyFormatError(ValueError):
     """旧版二进制格式（OLE）无解析器——消息面自带转换指引，供端点/编排层直接透出给用户。"""
+
+
+class ScannedPageError(ValueError):
+    """PDF 含整页图路由页（无文字层/准扫描）但未注入 VisionExtractor——显式失败而非静默丢页。"""
+
+
+class VisionExtractor(ABC):
+    """视觉提取器：位图 → Markdown 文本（LLM 视觉路线，付费、按需升级）。
+
+    PdfParser 在两类页面上调用它（注入时）：
+    1. 整页路由页（无文字层扫描页，或“文字层薄+大居中图”的准扫描页）——整页渲染 PNG 提取；
+    2. 混合页内容图——仅当本地 OCR 有效字数超阈（表格/截图类“文字在图里”）才升级提取，
+       标签级密度的图停在 OCR 文本，不为它花钱（VLM 成本天花板，见 core/parsers/pdf 模块注释）。
+    返回的 Markdown 与文本页走同一条行解析路径（保证 blocks 归一）。
+    具体 LLM 客户端实现属外部能力适配层，由装配侧注入；未注入时扫描页抛 ScannedPageError、
+    超阈内容图停在“OCR 文本 + 待结构化”标注，绝不调用空提取器。
+    """
+
+    @abstractmethod
+    async def extract_markdown(self, *, png: bytes, page_no: int) -> str:
+        """单页/单图 PNG → Markdown。page_no 为 1-based 物理页码（仅供提示词/日志定位）。
+
+        约定：提取失败抛异常（编排层置 failed）；返回空串视为该图确无可提取内容。
+        """
+        raise NotImplementedError
+
+
+class OcrEngine(ABC):
+    """本地 OCR 引擎：图片位图 → 纯文本（分级漏斗第一级，零边际成本、付 CPU/内存）。
+
+    对混合页内容图全量运行：识别文本本身进 embedding 服务召回，其有效字数
+    同时是 VLM 升级闸门的计数依据。同步 CPU 推理，调用方（解析器）负责移出事件循环。
+    未安装/被配置关闭时装配侧 get_ocr() 返回 None——OCR 是增强而非前提，
+    缺席时解析器自动退回旧行为（无提取器=占位块；有提取器=全量送 VLM）。
+    """
+
+    @abstractmethod
+    def recognize(self, png: bytes) -> str:
+        """单图 PNG → 识别文本（低置信行应在实现内过滤；无结果返回空串）。"""
+        raise NotImplementedError
 
 
 # 旧版 Office 二进制格式 → 对应的 OOXML 新格式；解析库（python-docx/pptx/openpyxl）只吃 OOXML，
@@ -168,15 +222,18 @@ class TextSplitter(ABC):
         raise NotImplementedError
 
 
-def get_splitter(strategy: str = "heading_aware") -> TextSplitter:
+def get_splitter(
+    strategy: str = "heading_aware", *, file_type: str | None = None, **kwargs
+) -> TextSplitter:
     """按策略名返回切分器实例（heading_aware/recursive/semantic/...）。未注册则抛错。
 
     与 get_parser 对称：注册表与具体实现落在 app/core/splitters；此处延迟委托，
     既约定装配入口，又避免 core↔services 载入期相互 import（标题感知策略已落地）。
+    file_type/kwargs 透传给 core 侧：装配时传 doc.file_type 即可按类型解析护栏比例（Settings 驱动）。
     """
     from app.core.splitters import get_splitter as _impl
 
-    return _impl(strategy)
+    return _impl(strategy, file_type=file_type, **kwargs)
 
 
 # ==================== 阶段③：向量化 ====================
@@ -203,12 +260,25 @@ class Embedder(ABC):
         raise NotImplementedError
 
 
+def get_embedder(model: str, *, api_key: str | None = None) -> Embedder:
+    """按模型标识（如 dashscope:text-embedding-v3）返回 Embedder。未接入/缺凭据抛 ValueError。
+
+    与 get_parser/get_splitter 对称：实现落在 app/core/embedding；此处延迟委托。
+    是否需要嵌入由装配侧（_run_with_session）按向量层开关决定，未启用时不会调到这里。
+    api_key：超管在系统设置页填写、密文存库的 key（装配层解出后显式传入）；
+    传 None 时 builder 落各自 .env 兜底，core 不查库。
+    """
+    from app.core.embedding import get_embedder as _impl
+
+    return _impl(model, api_key=api_key)
+
+
 # ==================== 阶段④：入库 ====================
 class VectorIndexer(ABC):
     """入库：把"切片 + 向量"写入向量库（Milvus）并回填 MySQL 关联。
 
-    落点：内部组合 app/core/vector_store（补 insert/query 原语）与 KbChunkRepository
-    （落 kb_chunks 行）；此处仅约定语义，编排层不直接触碰 Milvus。
+    落点：内部组合 app/core/vector_store（insert/delete 原语已备）与 kb_chunks 行写入
+    （实现见 app/core/vector_indexer）；此处仅约定语义，编排层不直接触碰 Milvus。
     """
 
     @abstractmethod
@@ -236,11 +306,21 @@ class VectorIndexer(ABC):
 
 
 # ==================== 编排层 ====================
+# 处理进行中的中间态：后台作业据此互斥（同文档并发摄取只跑一个）
+IN_FLIGHT_STATUSES: frozenset[DocStatus] = frozenset(
+    {DocStatus.PARSING, DocStatus.CHUNKING, DocStatus.EMBEDDING}
+)
+
+# error_message 列宽 512；异常文本截断入库，防溢出回滚雪上加霜
+_ERROR_MSG_MAX = 512
+
+
 class DocumentProcessor:
     """流水线编排：载入文档 → 解析 → 切分 → 向量化 → 入库，逐步推进 status，异常置 failed。
 
-    通过依赖注入持有四阶段适配器；持有 AsyncSession 以按 document_id 定位文档、
-    流转 status / error_message、回填 chunk_count 并落 kb_chunks。
+    通过依赖注入持有四阶段适配器（便于替换与单测）；持有 AsyncSession 以按 document_id
+    定位文档、流转 status / error_message、回填 chunk_count。embedder 为 None 表示
+    向量层未启用（装配侧决定），此时跳过嵌入阶段、切片仅落 MySQL。
     """
 
     def __init__(
@@ -249,26 +329,94 @@ class DocumentProcessor:
         *,
         parser: DocumentParser,
         splitter: TextSplitter,
-        embedder: Embedder,
+        embedder: Embedder | None,
         indexer: VectorIndexer,
         chunk_size: int = 800,
         chunk_overlap: int = 100,
     ) -> None:
-        raise NotImplementedError
+        self._session = session
+        self.parser = parser
+        self.splitter = splitter
+        self.embedder = embedder
+        self.indexer = indexer
+        # 配置事故地板（对齐 chunk_markdown 入口护栏）：真实文档里过小的预算几乎必然是
+        # 误配，与其放大成千块碎片白耗 embedding，不如收敛到下限；overlap 超过半预算
+        # 会让窗口推进退化（切片几乎不前进）。门槛放编排层而非切分器 split()：split 是
+        # 纯函数，单测用小预算驱动装箱是合法用法。
+        self._chunk_size = max(100, int(chunk_size))
+        self._chunk_overlap = max(0, min(int(chunk_overlap), self._chunk_size // 2))
+        # 测试可在构造后替换这些仓储属性（注入 fake）
+        from app.repositories.kb_repo import KbDocumentRepository, KnowledgeBaseRepository
+
+        self.docs = KbDocumentRepository(session)
+        self.kbs = KnowledgeBaseRepository(session)
 
     async def ingest_document(self, *, document_id: int) -> None:
-        """端到端处理一篇已上传（status=pending）的文档。
+        """端到端处理一篇已上传（status=pending/failed/ready 重做）的文档。
 
-        待实现的步骤骨架（每步前后驱动 status，见模块 docstring 的状态机）：
-          1. 载入 KbDocument，校验存在与归属；非 pending/已 ready 的幂等处理策略在此定。
-          2. parsing   ：storage.read_stream(file_path) 汇聚为 raw → parser.parse。
-          3. chunking  ：splitter.split(parsed, chunk_size, chunk_overlap)。
-          4. embedding ：embedder.embed([d.content for d in drafts])。
-          5. index/ready：indexer.index(...) 落向量+切片 → 回填 chunk_count、status=ready。
-        任一阶段异常：捕获 → 记录 error_message → status=failed；
-        若已写入部分切片/向量，按 document_id 清理，保证不残留脏数据。
+        幂等与并发：处于中间态（别的作业在跑）或文档已删 → 静默跳过；
+        重做时 index 自带"先清后写"，失败由 index 实现自愈清理，本层只负责置 failed。
         """
-        raise NotImplementedError
+        doc = await self.docs.get_by_id(document_id)
+        if doc is None:
+            logger.warning("摄取跳过：文档 %s 不存在或已删除", document_id)
+            return
+        if doc.status in IN_FLIGHT_STATUSES:
+            logger.warning("摄取跳过：文档 %s 正在处理中（status=%s）", document_id, doc.status)
+            return
+
+        try:
+            # ① 解析：流式读回原始字节（上限 upload_max_bytes，50MB 级可整体入内存）
+            await self._advance(doc, DocStatus.PARSING)
+            raw = await self._read_raw(doc)
+            parsed = await self.parser.parse(file_type=doc.file_type, raw=raw)
+
+            # ② 切分（纯函数，无 IO）
+            await self._advance(doc, DocStatus.CHUNKING)
+            drafts = self.splitter.split(
+                parsed, chunk_size=self._chunk_size, chunk_overlap=self._chunk_overlap
+            )
+
+            # ③ 向量化：向量层未启用（embedder=None）时整段跳过
+            vectors: list[list[float]] = []
+            if drafts and self.embedder is not None:
+                await self._advance(doc, DocStatus.EMBEDDING)
+                vectors = await self.embedder.embed([d.content for d in drafts])
+
+            # ④ 入库 + 回填：空切片也走 index，以清掉重做前可能残留的旧行/旧向量
+            await self.indexer.index(
+                kb_id=doc.kb_id, document_id=doc.id, drafts=drafts, vectors=vectors
+            )
+            doc.chunk_count = len(drafts)
+            doc.error_message = None
+            await self._advance(doc, DocStatus.READY)
+            logger.info("摄取完成：doc=%s chunks=%d", document_id, len(drafts))
+        except Exception as exc:  # noqa: BLE001 - 流水线任何异常都归置 failed，绝不穿抛
+            logger.exception("摄取失败：doc=%s", document_id)
+            await self._mark_failed(doc, exc)
+
+    async def _advance(self, doc: KbDocument, status: DocStatus) -> None:
+        """状态流转独立提交：前端轮询/崩溃现场都能看到中间态。"""
+        doc.status = status
+        await self._session.commit()
+
+    async def _read_raw(self, doc: KbDocument) -> bytes:
+        from app.core.file_store import get_storage
+
+        buf = bytearray()
+        async for chunk in get_storage().read_stream(doc.file_path):
+            buf.extend(chunk)
+        return bytes(buf)
+
+    async def _mark_failed(self, doc: KbDocument, exc: Exception) -> None:
+        """置 failed + 透出给用户的原因；会话已坏时只记日志，不再抱期望写库。"""
+        doc.status = DocStatus.FAILED
+        doc.error_message = str(exc)[:_ERROR_MSG_MAX]
+        try:
+            await self._session.commit()
+        except Exception:  # noqa: BLE001
+            await self._session.rollback()
+            logger.exception("置 failed 时会话提交失败：doc=%s", doc.id)
 
 
 # ==================== 通用作业入口 ====================
@@ -286,4 +434,59 @@ async def ingest_document_pipeline(document_id: int, *, session: AsyncSession | 
 
     2C4G 下同步入口会阻塞请求直至解析+嵌入完成，仅适合小文档“返回即就绪”；大文档宜异步。
     """
-    raise NotImplementedError
+    if session is not None:
+        await _run_with_session(session, document_id)
+        return
+
+    from app.core.database import AsyncSessionLocal
+
+    async with AsyncSessionLocal() as own:
+        try:
+            await _run_with_session(own, document_id)
+        except Exception:  # noqa: BLE001 - 后台末道防线：processor 已自处理大部分异常，这里兜住装配/提交崩溃
+            logger.exception("后台摄取异常：doc=%s", document_id)
+
+
+async def _run_with_session(session: AsyncSession, document_id: int) -> None:
+    """装配四阶段适配器并驱动一次摄取。装配失败（旧格式/未注册类型/缺 key）也置 failed。"""
+    from app.core import vector_store
+    from app.repositories.kb_repo import KbDocumentRepository, KnowledgeBaseRepository
+
+    docs = KbDocumentRepository(session)
+    doc = await docs.get_by_id(document_id)
+    if doc is None:
+        logger.warning("摄取跳过：文档 %s 不存在或已删除", document_id)
+        return
+    kb = await KnowledgeBaseRepository(session).get_by_id(doc.kb_id)
+    if kb is None:  # 库已软删（正常情况下文档行也应已删，防窗口）
+        logger.warning("摄取跳过：文档 %s 所属库 %s 不存在", document_id, doc.kb_id)
+        return
+
+    try:
+        parser = get_parser(doc.file_type)
+        # 按文件类型解析切分参数（如 pptx 护栏=0 保逐页溯源）；具体映射表在 Settings
+        splitter = get_splitter(file_type=doc.file_type)
+        # 向量层启用才需要 embedder；未启用降级为“只切分落 MySQL，vector_id NULL”
+        embedder = None
+        if vector_store.is_enabled():
+            # key 优先级：超管前端填写（DB 密文）> provider 的 .env 兜底（传 None 即落兜底）
+            from app.services.system_setting_service import SystemSettingService
+
+            db_api_key = await SystemSettingService(session).get_embedder_api_key(
+                kb.embedding_model
+            )
+            embedder = get_embedder(kb.embedding_model, api_key=db_api_key)
+        from app.core.vector_indexer import MilvusChunkIndexer
+
+        indexer = MilvusChunkIndexer(session, dim=kb.embedding_dim)
+    except Exception as exc:  # noqa: BLE001 - 装配期失败对用户可见地落在文档上，而非只进日志
+        logger.warning("摄取装配失败：doc=%s (%s)", document_id, exc)
+        doc.status = DocStatus.FAILED
+        doc.error_message = str(exc)[:_ERROR_MSG_MAX]
+        await session.commit()
+        return
+
+    processor = DocumentProcessor(
+        session, parser=parser, splitter=splitter, embedder=embedder, indexer=indexer
+    )
+    await processor.ingest_document(document_id=document_id)

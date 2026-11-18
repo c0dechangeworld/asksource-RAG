@@ -13,6 +13,9 @@ export interface TokenInfo {
   loginAt: string
   /** access token 过期时刻(ms epoch),用于临期主动续期 */
   expiresAt: number
+  /** 是否超级管理员(登录时从 /me 快照落库)：仅用于前端展示裁剪(导航/设置页区块)，
+   *  真正的门禁在后端接口；撤权/升权在下次登录生效 */
+  is_superuser?: boolean
 }
 
 const TOKEN_KEY = 'asksource-auth-token'
@@ -45,4 +48,9 @@ export function isTokenExpired(): boolean {
   const token = loadToken()
   if (!token) return true
   return Date.now() >= token.expiresAt - EXPIRY_MARGIN_MS
+}
+
+/** 当前会话是否超管(未登录或旧版令牌无此字段一律 false，展示侧保守隐藏) */
+export function isSuperUser(): boolean {
+  return loadToken()?.is_superuser === true
 }

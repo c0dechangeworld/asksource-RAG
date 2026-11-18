@@ -1,0 +1,75 @@
+# ============================================================================
+# Milvus Standalone 三件套 —— 专用向量库服务器（2C4G）独立编排
+# 用法：拷到【新服务器】上（本文件不进 backend 镜像，也不参与应用机 compose）：
+#   1) 与应用机同 VPC 同内网；安全组仅放行应用机内网 IP 访问 19530，其余端口不对内网外开放；
+#   2) 同目录建 .env 填 minio 口令：
+#        MINIO_ROOT_USER=<非默认用户名>
+#        MINIO_ROOT_PASSWORD=<强口令>
+#   3) 4G 内存是官方下限，务必先加 swap（防 OOM kill）：
+#        fallocate -l 4G /swapfile && chmod 600 /swapfile && mkswap /swapfile && swapon /swapfile
+#        echo '/swapfile none swap sw 0 0' >> /etc/fstab
+#   4) docker compose up -d，验证：curl -f http://<内网IP>:19530/ 或看三容器 healthy 后日志稳定
+#   5) 应用机根 .env 切：MILVUS_URI=http://<本国内网IP>:19530（开了认证再填 MILVUS_TOKEN）
+# 版本线说明：milvus 锁 2.6.x（production-safe 线，与 pymilvus>=2.5,<3.0 同代）；
+#   ⚠ 不要升 3.0——2.x→3.0 是断点换代（Storage V3/Woodpecker，写入后不可回滚）。
+# ============================================================================
+
+services:
+  milvus:
+    # 版本线：2C4G 轻量机锁 2.5.x（成熟稳定、资源占用低）。2.6.x 引入新 Streaming Node/Woodpecker
+    # WAL 架构，在小内存单机上易触发 streaming node 启动失败→崩溃重启循环（no available streaming node），
+    # 故此处降回 v2.5.27。与 pymilvus>=2.5,<3.0 同代兼容；升级 2.5→2.6 前需先扩内存再按官方升级序走。
+    image: milvusdb/milvus:v2.5.27
+    container_name: asr_milvus
+    restart: unless-stopped
+    mem_limit: 2.5g
+    command: ["milvus", "run", "standalone"]
+    environment:
+      ETCD_ENDPOINTS: etcd:2379
+      MINIO_ADDRESS: minio:9000
+      # 对象存储凭据必须与 minio 服务的 MINIO_ROOT_USER/PASSWORD 一致（同一 .env 取值），
+      # 否则 Milvus 用默认 minioadmin 连自定口令的 MinIO → "Access Key Id does not exist" →
+      # DataCoord 起不来 → streaming/WAL 崩、容器无限重启（2.5/2.6 同病，与版本无关）。
+      MINIO_ACCESS_KEY_ID: ${MINIO_ROOT_USER:?需在本目录 .env 设置}
+      MINIO_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD:?需在本目录 .env 设置}
+    volumes:
+      - ./data/milvus:/var/lib/milvus
+    ports:
+      - "19530:19530"          # gRPC；靠安全组限制来源，勿暴露公网
+    depends_on: [etcd, minio]
+    networks: [milvusnet]
+
+  etcd:
+    image: quay.io/coreos/etcd:v3.5.14
+    container_name: asr_etcd
+    restart: unless-stopped
+    mem_limit: 512m
+    environment:
+      ETCD_AUTO_COMPACTION_MODE: revision
+      ETCD_AUTO_COMPACTION_RETENTION: "1000"
+      ETCD_QUOTA_BACKEND_BYTES: "4294967296"
+    volumes:
+      - ./data/etcd:/etcd
+    command: etcd -advertise-client-urls=http://etcd:2379 -listen-client-urls http://0.0.0.0:2379 --data-dir /etcd
+    networks: [milvusnet]
+
+  minio:
+    # 注意：MinIO 官方已关闭 Docker Hub(minio/minio) 与 quay.io(minio/minio) 的匿名拉取，
+    # 两者都会报 pull access denied / 401 UNAUTHORIZED。改用社区构建版 pgsty/minio（标准 MinIO
+    # 二进制，server 子命令与 MINIO_ROOT_USER/PASSWORD 环境变量不变），Docker Hub 公开可拉。
+    # ⚠ 勿改回 minio/minio 或 quay.io/minio/minio。国内拉取慢可配 Docker Hub 加速器。
+    image: pgsty/minio:RELEASE.2026-08-04T00-00-00Z
+    container_name: asr_minio
+    restart: unless-stopped
+    mem_limit: 768m
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?需在本目录 .env 设置}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?需在本目录 .env 设置}
+    volumes:
+      - ./data/minio:/minio_data
+    command: minio server /minio_data   # 9001 控制台不开启，省内存；排查时临时加 --console-address
+    networks: [milvusnet]
+
+networks:
+  milvusnet:
+    driver: bridge

@@ -18,8 +18,9 @@ from app.schemas.knowledge import (
     KnowledgeBaseUpdate,
 )
 from app.schemas.token import MessageOut
+from app.services.document_processor import ingest_document_pipeline
 from app.services.kb_service import KbError, KnowledgeService
-from app.tasks.kb_vector import drop_collection_for_kb, ensure_collection_for_kb
+from app.tasks.kb_vector import delete_vectors_for_doc, drop_collection_for_kb, ensure_collection_for_kb
 
 # 完整路径 = /api(网关) + /kb(服务) + /v1(本服务版本) + 具体端点
 # 当前挂在 auth 应用内，chunk 微服务(8001)落地后整组迁出
@@ -92,13 +93,17 @@ async def get_kb(kb_id: int, session: DBSession, current_user: CurrentUser):
 @router.patch(
     "/bases/{kb_id}",
     response_model=KnowledgeBaseOut,
-    summary="更新知识库名称/描述",
+    summary="更新知识库名称/描述/可见性",
 )
 async def update_kb(kb_id: int, payload: KnowledgeBaseUpdate, session: DBSession, current_user: CurrentUser):
     service = get_kb_service(session)
     try:
         kb = await service.update_kb(
-            user=current_user, kb_id=kb_id, name=payload.name, description=payload.description
+            user=current_user,
+            kb_id=kb_id,
+            name=payload.name,
+            description=payload.description,
+            visibility=payload.visibility,
         )
     except KbError as exc:
         raise _to_http(exc) from exc
@@ -182,7 +187,12 @@ async def upload_document(
         await file.close()
     # 首次有文档入库：提交后懒建 collection（幂等·尽力而为；写向量阶段会再兜底）
     background_tasks.add_task(ensure_collection_for_kb, kb_id)
-    # payload.immediate_index 预留：待流水线接入后，True 传请求会话同步跑 ingest_document_pipeline；False post-commit 后台跑
+    # immediate_index=True：在请求会话内同步跑完流水线（小文档“返回即就绪”）；
+    # 失败不阻断上传——处理器已把 status/error 落在文档行上，快照重读透出。
+    # False：仅登记+落盘，后台作业由用户手动摄取或后续自动触发驱动。
+    if payload.immediate_index:
+        await ingest_document_pipeline(doc.id, session=session)
+        await session.refresh(doc)
     return DocumentOut.model_validate(doc)
 
 
@@ -220,23 +230,36 @@ async def rename_document(
     "/documents/{doc_id}/ingest",
     response_model=DocumentOut,
     status_code=status.HTTP_202_ACCEPTED,
-    summary="摄取文档（解析→切分→嵌入→入库；流水线待实现）",
+    summary="摄取文档（解析→切分→嵌入→入库，后台作业；返回复位后的快照）",
 )
-async def ingest_document(doc_id: int, session: DBSession, current_user: CurrentUser):
-    # 接口契约先行：校验文档归属 → 幂等置 pending → 复用通用作业入口 ingest_document_pipeline → 返回快照(202)。
-    # 具体逻辑待 app/services/document_processor 各阶段落地后填充，当前仅占位。
-    raise HTTPException(status_code=501, detail="文档摄取流水线尚未实现")
+async def ingest_document(
+    doc_id: int,
+    background_tasks: BackgroundTasks,
+    session: DBSession,
+    current_user: CurrentUser,
+):
+    # 验归属 + 拒在途 + 复位 pending；流水线在响应提交后的后台作业里跑
+    # （FastAPI 先执行依赖 teardown 的 commit，再跑 BackgroundTasks，自开会话读得到）。
+    service = get_kb_service(session)
+    try:
+        doc = await service.prepare_ingest(user=current_user, doc_id=doc_id)
+    except KbError as exc:
+        raise _to_http(exc) from exc
+    background_tasks.add_task(ingest_document_pipeline, doc.id)
+    return DocumentOut.model_validate(doc)
 
 
 @router.delete(
     "/documents/{doc_id}",
     response_model=MessageOut,
-    summary="删除文档（软删除，级联切片）",
+    summary="删除文档（软删除，级联切片；清理上传文件与向量）",
 )
-async def delete_document(doc_id: int, session: DBSession, current_user: CurrentUser):
+async def delete_document(doc_id: int, background_tasks: BackgroundTasks, session: DBSession, current_user: CurrentUser):
     service = get_kb_service(session)
     try:
-        await service.delete_document(user=current_user, doc_id=doc_id)
+        doc = await service.delete_document(user=current_user, doc_id=doc_id)
     except KbError as exc:
         raise _to_http(exc) from exc
+    # 提交后异步清该文档向量（与删库 drop collection 同款尽力而为）；向量层未启用自动跳过
+    background_tasks.add_task(delete_vectors_for_doc, doc.kb_id, doc.id)
     return MessageOut(detail="文档已删除")

@@ -44,14 +44,45 @@ class Settings(BaseSettings):
 
     # --- Milvus 向量层（一库一 collection，懒建）---
     # 空字符串 = 向量层未启用，所有向量操作优雅 no-op（本地纯 MySQL 开发可跑）；
-    # 统一 URI 契约：lite 填文件路径(如 ./data/milvus_kb.db)，Standalone 填 http://milvus:19530
+    # URI 必为 Milvus Standalone 的 http(s):// 连接串（milvus-lite 已下线，不再支持文件路径）
     milvus_uri: str = ""
-    milvus_token: str = ""                  # server 模式 "user:password"；lite 忽略
+    milvus_token: str = ""                  # server 认证 "user:password"；未开认证留空即可
     milvus_collection_prefix: str = "kb_"    # collection 名 = 前缀 + kb_id
 
     # --- 文件存储层（原始文档落盘/读取；后端可插拔）---
     storage_backend: str = "local"          # local | oss（后续）；决定 app/core/file_store 的实现
     upload_dir: str = "./data/uploads"      # local 后端根目录；相对路径按 BASE_DIR 解析，容器内为 /app/data/uploads
+
+    # --- Embedding（DashScope OpenAI 兼容模式；向量层启用时必需）---
+    # 空 = 未配置：摄取到嵌入阶段显式失败（静默不写向量是检索质量陷阱）
+    dashscope_api_key: str = ""
+    embedding_base_url: str = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+    # 硅基流动（同为 OpenAI 兼容协议）：key 的正式来源是超管在前端填写（存 DB 密文，
+    # 见 services/system_setting_service）；这里仅作 DB 未配置时的 .env 兜底。
+    siliconflow_api_key: str = ""
+    siliconflow_base_url: str = "https://api.siliconflow.cn/v1"
+    embedding_batch_size: int = 10          # 单次请求文本数上限（低于官方批量限制，宁小勿超）
+    embedding_timeout_seconds: float = 60.0  # 单次嵌入请求超时；上游拖死时快速失败
+    # 瞬时错误重试：仅 429/5xx/网络错误进指数退避；400/401/403 与维度不符等结构性错误快败（重试只白耗配额、拖长作业）
+    embedding_retry_max_attempts: int = 3    # 含首次调用；1=关闭重试
+    embedding_retry_base_delay: float = 0.5  # 退避上限序列 = base * 2^n（配合 full jitter）
+    embedding_retry_max_delay: float = 8.0   # 单次等待封顶（秒）；也封顶上游过大的 Retry-After
+
+    # --- 本地 OCR（PDF 混合页内容图分级漏斗的第一级：全量提取文字 + 为 VLM 计数门控）---
+    # rapidocr 未安装时自动降级为无 OCR（内容图退回占位块），见 core/ocr.get_ocr；
+    # 2C4G 预算提醒：模型运行时常驻 ~300MB、单核 0.5~2s/图，内存吃紧时置 false 关闭
+    ocr_enabled: bool = True
+    ocr_min_confidence: float = 0.5     # 低于该置信度的识别行丢弃（装饰纹理乱码会虚增计数、污染 chunk）
+    # VLM 升级闸门：内容图 OCR 有效字数 ≥ 此值才值得花钱结构化——
+    # 字数高 = 表格/截图类“文字在图里”，结构丢失最重，VLM 增量最大；标签级图仅靠 OCR 文字进检索
+    vlm_trigger_min_chars: int = 100
+
+    # --- 切分策略（HeadingAwareSplitter；取舍详见 core/splitters/heading_aware 模块注释）---
+    # 碎块护栏：小节正文未占到预算此比例时，遇 section_path 变化不结块、跨标题继续攒。
+    # 0.0=关闭（严格“一 chunk 一主题”硬边界）
+    split_min_chunk_ratio: float = 0.3
+    # 按文件类型覆盖（JSON 对象，键为小写去点扩展名）：pptx 默认强制硬边界，保住逐页溯源
+    split_min_chunk_ratio_overrides: dict[str, float] = {"pptx": 0.0}
 
     # --- 上传防护（单文件大小上限 + 扩展名白名单）---
     upload_max_bytes: int = 50 * 1024 * 1024  # 单文件上限(字节)；0=不限。流式累计超限即中断并清理半成品
@@ -90,13 +121,11 @@ class Settings(BaseSettings):
 
     @field_validator("milvus_uri", mode="after")
     @classmethod
-    def _resolve_milvus_uri(cls, v: str) -> str:
-        """lite 文件路径按 BASE_DIR 解析(同 log_dir)，兼容从任意目录启动；
-        http(s) URL(Standalone) 与空值(未启用)原样保留。"""
-        if not v or v.startswith(("http://", "https://")):
-            return v
-        p = Path(v)
-        return str(p if p.is_absolute() else BASE_DIR / p)
+    def _validate_milvus_uri(cls, v: str) -> str:
+        """URI 形态护栏：空(向量层未启用)或 http(s):// 开头；文件路径时代已随 lite 下线。"""
+        if v and not v.startswith(("http://", "https://")):
+            raise ValueError(f"MILVUS_URI 必须是 http(s):// 连接串（Milvus Standalone），收到: {v!r}")
+        return v
 
 
 @lru_cache

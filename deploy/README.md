@@ -225,48 +225,48 @@ sudo ufw enable
 
 ---
 
-## 11. 向量库（Milvus）演进与预留
+## 11. 向量库（Milvus Standalone，独立服务器）
 
-**当前状态：只预留、未启用**，起停行为与接入前完全一致。设计取向是「轻量起步 + 一条低摩擦的升级路径」。
+**当前形态：专用 2C4G 新服务器跑 Milvus Standalone 三件套，应用机不再有向量库进程**。milvus-lite 已下线（代码、依赖、挂载、配置全部移除）。
 
-### 11.1 为什么这么选
+### 11.1 架构变迁
 
-Milvus Standalone 是 etcd + MinIO + milvus 三件套，官方下限就要 **~4G 内存**，而这台 2C4G 已被 `MySQL 1G + backend 1G + nginx 128M + 系统` 占满，硬塞必然 OOM。所以：
+- 起步阶段：应用机 2C4G 内存已被 `MySQL 1G + backend 1G + nginx 128M + 系统` 占满，起不了三件套（官方下限 ~4G），所以用进程内文件库 milvus-lite。
+- 现状：新购专用向量库服务器，三件套独立部署；应用机只留一个 `http://` 连接串。
+- 接入层始终只认 `MILVUS_URI`（lite/server 同一套 `MilvusClient` API），本次切换只改了配置/部署/依赖，业务代码未动。
 
-- **起步用 `milvus-lite`**：`pymilvus` 自带的进程内文件库，随 backend 进程跑，**不额外起容器、不额外占内存**，只吃磁盘和一个 `.db` 文件。中小数据量（百万级向量以内）够用。
-- **升级再切 Milvus Standalone**：数据量/并发起来后，切到真正的 Milvus（需先把机器升到 **8G+**）。
+### 11.2 连接配置（应用机）
 
-### 11.2 关键：靠统一的 `MILVUS_URI` 契约保证可平滑迁移
-
-后端接入时只认一个连接串，lite 和 server 用的是同一套 `MilvusClient` API，换后端只是换 URI，业务代码不动：
-
-| 阶段 | `MILVUS_URI` | 额外资源 |
+| 变量 | 值 | 说明 |
 |---|---|---|
-| 起步 lite | `/app/data/milvuslite/milvus.db` | 仅磁盘（挂 `./data/milvus-lite` 卷） |
-| 升级 server | `http://milvus:19530` + `MILVUS_TOKEN` | compose `milvus` profile 三件套 + 8G 内存 |
+| `MILVUS_URI` | `http://<新服务器内网IP>:19530` | 留空 = 向量层未启用，所有向量操作 no-op（本地开发默认形态）；**非 http 值会在启动期被配置护栏拒绝** |
+| `MILVUS_TOKEN` | `user:password` | 仅 server 开启认证后需要；默认不开认证，靠安全组限源 |
+| `MILVUS_COLLECTION_PREFIX` | `kb_` | 不变 |
 
-### 11.3 预留了哪些东西
+### 11.3 新服务器部署步骤
 
-- `docker-compose.yml`：backend 里注释好的 `MILVUS_URI/MILVUS_TOKEN` 透传与 `./data/milvus-lite` 挂载；文件末尾 `profiles: ["milvus"]` 隔离的 milvus/etcd/minio 模板（默认不启动）。
-- `.env.example`：向量库变量段（lite/server 两种取值示例 + minio 口令）。
-- `.gitignore`：`data/` 已忽略（lite 库文件、未来 etcd/minio/milvus 数据都落这里，不入库）。
+1. 安全组：19530 仅放行应用机内网 IP；其余端口（含 etcd/minio）不对任何外部地址开放；建议两台机器同 VPC 同地域。
+2. 加 4G swap（2C4G 是官方下限，防 OOM kill）：`fallocate -l 4G /swapfile && chmod 600 /swapfile && mkswap /swapfile && swapon /swapfile`，并追写 `/etc/fstab`。
+3. 拷走 `deploy/milvus-server/docker-compose.yml`，同目录建 `.env` 填 `MINIO_ROOT_USER/MINIO_ROOT_PASSWORD`（值独占一行，勿用行内 #）。⚠ 这两个值同时被 milvus 服务读取并透传为 `MINIO_ACCESS_KEY_ID/MINIO_SECRET_ACCESS_KEY`——**对象存储凭据两端必须一致**，否则 Milvus 会拿默认 `minioadmin` 去连自定口令的 MinIO，鉴权失败导致 DataCoord 起不来、容器崩溃重启循环（详见 11.5 排障）。
+4. 预建数据目录并按运行用户设属主：`mkdir -p data/milvus data/etcd data/minio`；其中 `data/milvus` 需 `chown -R 1000:1000 data/milvus`（milvus 容器以 uid=1000 运行），`data/etcd`、`data/minio` **保持 root**（对应容器以 root 运行，改动反会搞坏）。
+5. `docker compose up -d`；确认三容器都稳定 `Up`，尤其 `docker inspect asr_milvus --format '{{.RestartCount}}'` 应为 0（不再反复重启）。在应用机上验证连通：`curl -v <内网IP>:19530`（TCP 能通即可，gRPC 不响应 HTTP 正文）。
+6. 应用机根 `.env` 填 `MILVUS_URI`，`docker compose up -d --force-recreate backend`；backend 日志出现「Milvus 客户端已连接」即打通。
+7. 存量：milvus-lite 无历史数据，属**干净切换、无需迁移**；首次有文档摄取时由流水线懒建 collection 并写向量。应用机残留的 `data/milvus-lite/` 可归档删除。
 
-### 11.4 启用步骤
+版本线：compose 现锁 **milvus v2.5.27**（2C4G 上更省内存、更稳；与 `pymilvus>=2.5,<3.0` 同代兼容）。**v2.6.x 亦可跑**（11.5 那次崩溃与版本无关），需要 2.6 新特性时把镜像换回 `milvusdb/milvus:v2.6.x` 即可，凭据修复对两版通用。**不要升 3.0**——2.x→3.0 是断点换代（Storage V3/Woodpecker，写入后镜像不可回滚）。
 
-**A. 启用 milvus-lite（起步，机器不用升级）**
-1. `backend/requirements.txt` 加 `pymilvus>=2.4`（lite 随 pymilvus 提供）。
-2. 宿主机准备可写目录：`mkdir -p data/milvus-lite && chown -R 10001:10000 data/milvus-lite`（对应容器内 appuser）。
-3. 取消 compose backend 中 `MILVUS_URI` 与 lite 挂载两行注释；`.env` 设 `MILVUS_URI=/app/data/milvuslite/milvus.db`。
-4. `docker compose up -d --build backend`。
+### 11.4 内存预算（新服务器 4G）
 
-**B. 升级到 Milvus Standalone（机器需先升到 8G+）**
-1. 取消 compose 末尾 milvus/etcd/minio 三个 service 的注释，锁定具体镜像版本。
-2. backend 的 `MILVUS_URI` 改成 `http://milvus:19530`，按需填 `MILVUS_TOKEN`，去掉 lite 挂载。
-3. `.env` 设 `MINIO_ROOT_PASSWORD` 等；重排内存预算（例：milvus 3g / minio 1g / etcd 512m / backend 1g / MySQL 1g，需 8G 总内存）。
-4. `docker compose --profile milvus up -d`。
-5. 把 lite 里的历史向量按 collection 重新导入 server（lite→server 无自动同步，按业务重灌或导出导入）。
+`milvus 2.5g + etcd 512m + minio 768m ≈ 3.8g`，靠 swap 兜底；摄取高峰（PDF 解析不在本机，向量写入小批）风险可控。若 9001 控制台不需要，compose 已默认不启用。应用机侧 backend 镜像不再装 `milvus-lite`，重建镜像后体积略降。
 
-> 19530 / etcd / minio 均只在容器内网，不对公网映射，与 MySQL 同样处理。
+> 运维提醒：本方案下向量层从“进程内”变“网络依赖”，新服务器宕机 = 摄取/检索的向量链路不可用（MySQL 切片仍在）；健康检查与重启策略（restart: unless-stopped）已内置，备份只需管 `data/` 三目录 + 必要时全量重摄取兜底。
+
+### 11.5 部署踩坑速查（本节均为实测坐实）
+
+- **minio 镜像拉不下来**（`pull access denied` / quay.io `401`）：MinIO 官方已关闭 Docker Hub(`minio/minio`) 与 quay.io 的匿名拉取，两条官方路都失效。改用社区构建版 `pgsty/minio:RELEASE.2026-08-04T00-00-00Z`（标准 MinIO，`server` 子命令与 `MINIO_ROOT_USER/PASSWORD` 不变）；国内直连慢可配 Docker Hub 加速器。
+- **asr_milvus 反复重启、etcd/minio 却稳定**（`docker inspect` 得 `oom=false`、`RestartCount` 递增）：日志下游会刷一串迷惑错误——`no available streaming node`、`wal release timeout`、`find no available datacoord`。**真凶看最早的 fatal 行**：`storage/minio_object_storage.go ... failed to check blob bucket exist ... The Access Key Id you provided does not exist`。即对象存储凭据两端不一致（Milvus 用默认 minioadmin 连自定口令 MinIO）。**修复**：给 milvus 服务补 `MINIO_ACCESS_KEY_ID=${MINIO_ROOT_USER}`、`MINIO_SECRET_ACCESS_KEY=${MINIO_ROOT_PASSWORD}`（现 compose 已内置），再 `down`→清空 `data/{milvus,etcd,minio}/*`→`up`。
+- **判据**：修好后 `asr_milvus` 稳定 `Up`、`RestartCount=0`、日志出现 `Milvus Proxy ... successfully started`。
+- 注意：该凭据坑与版本无关，2.5.x / 2.6.x 同样中招，别误判成版本问题去升降级。
 
 ---
 

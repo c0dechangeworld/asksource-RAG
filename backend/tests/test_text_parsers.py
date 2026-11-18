@@ -13,6 +13,7 @@ import json as _json
 import pytest
 
 from app.core.parsers._util import (
+    clean_heading_text,
     decode_text,
     join_path,
     push_heading,
@@ -60,6 +61,21 @@ def test_md_heading_stack_drives_section_path():
     assert by_text["内容A"].section_path == "一级"
     assert by_text["内容B"].section_path == "一级 > 二级"
     assert by_text["内容C"].section_path == "回到一级"  # 回退应弹出旧栈
+
+
+def test_md_heading_bold_markers_stripped():
+    """标题里的成对 ** 是排版噪声：入栈前剥掉，HEADING.text 与拼出的 section_path 都不带星号。"""
+    doc = _parse(MarkdownParser, "md", "## 二、大纲\n#### **2.2** 编号列表\n正文\n")
+    heads = [b for b in doc.blocks if b.kind is BlockKind.HEADING]
+    assert [h.text for h in heads] == ["二、大纲", "2.2 编号列表"]
+    body = next(b for b in doc.blocks if b.kind is BlockKind.TEXT)
+    assert body.section_path == "二、大纲 > 2.2 编号列表"
+
+
+def test_md_body_inline_bold_preserved():
+    """剥星号只管标题：正文是散文，行内强调原样保留（归一是块级的事）。"""
+    doc = _parse(MarkdownParser, "md", "# 章\n这是 **重点** 内容\n")
+    assert doc.blocks[-1].text == "这是 **重点** 内容"
 
 
 def test_md_code_fence_preserves_newlines():
@@ -194,6 +210,14 @@ def test_push_and_join_path():
     assert join_path([]) is None
 
 
+def test_clean_heading_text_only_touches_bold_pairs():
+    """只剥成对 **：单星（斜体/乘号）与 __（可能是标识符）一律不动，宁留噪声不吃真字符。"""
+    assert clean_heading_text("**2.2** 编号列表") == "2.2 编号列表"
+    assert clean_heading_text("甲 **重点** 乙") == "甲 重点 乙"      # 中段加粗也剥 + 空格折叠
+    assert clean_heading_text("a*b 与 __init__") == "a*b 与 __init__"  # 单星/双下划线不动
+    assert clean_heading_text("**孤星") == "**孤星"                  # 无成对则原样
+
+
 def test_table_blocks_empty_and_degenerate():
     assert table_blocks_from_grid([], max_rows=100) == []
     only_header = table_blocks_from_grid([["a", "b"]], max_rows=100)
@@ -203,5 +227,6 @@ def test_table_blocks_empty_and_degenerate():
 # ==================== 解析 → 切分 协作 ====================
 def test_md_blocks_flow_into_splitter():
     doc = _parse(MarkdownParser, "md", "# 一\n甲\n# 二\n乙\n")
-    drafts = HeadingAwareSplitter().split(doc, chunk_size=1000, chunk_overlap=0)
+    # 关碎块护栏：本例验证标题分段机制（甲/乙各一字的小节仍逐节分开）
+    drafts = HeadingAwareSplitter(min_chunk_ratio=0.0).split(doc, chunk_size=1000, chunk_overlap=0)
     assert [d.section_path for d in drafts] == ["一", "二"]

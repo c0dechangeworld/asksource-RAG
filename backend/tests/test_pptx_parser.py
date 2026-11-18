@@ -187,5 +187,6 @@ def test_blocks_flow_into_heading_aware_splitter():
     s2.shapes.add_textbox(Inches(1), Inches(2), Inches(3), Inches(1)).text_frame.text = "乙内容"
     doc = _parse(_save(prs))
 
-    drafts = HeadingAwareSplitter().split(doc, chunk_size=1000, chunk_overlap=0)
+    # 验证 section_path 分段机制本身：关碎块护栏，让十几字的小节仍逐页分开
+    drafts = HeadingAwareSplitter(min_chunk_ratio=0.0).split(doc, chunk_size=1000, chunk_overlap=0)
     assert [d.section_path for d in drafts] == ["第一章", "第二章"]

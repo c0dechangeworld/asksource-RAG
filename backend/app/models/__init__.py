@@ -4,6 +4,7 @@ from app.models.kb_chunk import KbChunk
 from app.models.kb_document import DocStatus, KbDocument
 from app.models.knowledge_base import KnowledgeBase
 from app.models.refresh_token import RefreshToken
+from app.models.system_setting import SystemSetting
 from app.models.user import User
 
 __all__ = [
@@ -13,5 +14,6 @@ __all__ = [
     "KnowledgeBase",
     "KbDocument",
     "KbChunk",
+    "SystemSetting",
     "DocStatus",
 ]

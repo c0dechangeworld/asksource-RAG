@@ -7,10 +7,16 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 # embedding 模型注册表：标识 → 输出维度。客户端只能从这里选，维度由服务端派生、不收客户端输入。
 # 换模型 = 全量重嵌入，建库后不可变。
+# 硅基流动 bge-m3 固定 1024 维（不支持 dimensions 降维，请求侧相应关闭该字段）。
 ALLOWED_EMBEDDING_MODELS: dict[str, int] = {
     "dashscope:text-embedding-v3": 1024,
+    "siliconflow:BAAI/bge-m3": 1024,
 }
 DEFAULT_EMBEDDING_MODEL = "dashscope:text-embedding-v3"
+
+# 可见性：private 为当前默认；team/public 由共享按钮开放（仅改字段，
+# 跨用户可见/访问链路未打通前对他人仍不可见，见 knowledge_base 模型的预留说明）
+ALLOWED_VISIBILITIES: tuple[str, ...] = ("private", "team", "public")
 
 
 class KnowledgeBaseCreate(BaseModel):
@@ -27,10 +33,18 @@ class KnowledgeBaseCreate(BaseModel):
 
 
 class KnowledgeBaseUpdate(BaseModel):
-    """仅允许改名称与描述；embedding_model/visibility/status 不开放编辑。"""
+    """开放名称/描述/可见性；embedding_model/status 不开放编辑。"""
 
     name: str | None = Field(default=None, min_length=1, max_length=128)
     description: str | None = Field(default=None, max_length=512)
+    visibility: str | None = Field(default=None, examples=["team"])
+
+    @field_validator("visibility")
+    @classmethod
+    def _check_visibility(cls, v: str | None) -> str | None:
+        if v is not None and v not in ALLOWED_VISIBILITIES:
+            raise ValueError(f"不支持的可见性，可选：{', '.join(ALLOWED_VISIBILITIES)}")
+        return v
 
 
 class KnowledgeBaseOut(BaseModel):
