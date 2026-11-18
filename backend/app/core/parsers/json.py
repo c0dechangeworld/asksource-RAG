@@ -13,10 +13,11 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from app.core.parsers._util import decode_text, table_blocks_from_grid
+from app.core.parsers._util import read_text, table_blocks_from_grid
 from app.services.document_processor import (
     BlockKind,
     DocumentParser,
+    DocumentSource,
     ParsedBlock,
     ParsedDocument,
 )
@@ -28,8 +29,8 @@ class JsonParser(DocumentParser):
     def __init__(self, *, max_table_rows: int = 100) -> None:
         self._max_rows = max(1, max_table_rows)
 
-    async def parse(self, *, file_type: str, raw: bytes) -> ParsedDocument:
-        data = json.loads(decode_text(raw))
+    async def parse(self, *, source: DocumentSource) -> ParsedDocument:
+        data = json.loads(await read_text(source))
 
         if _is_record_array(data):
             blocks = self._records_to_blocks(data)

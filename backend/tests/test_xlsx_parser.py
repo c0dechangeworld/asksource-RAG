@@ -15,7 +15,12 @@ from openpyxl import Workbook
 
 from app.core.parsers import get_parser
 from app.core.parsers.xlsx import XlsxParser, _fmt_cell
-from app.services.document_processor import BlockKind, PaginationKind, ParsedDocument
+from app.services.document_processor import (
+    BlockKind,
+    DocumentSource,
+    PaginationKind,
+    ParsedDocument,
+)
 
 
 def _save(wb: Workbook) -> bytes:
@@ -25,7 +30,9 @@ def _save(wb: Workbook) -> bytes:
 
 
 def _parse(wb: Workbook, *, max_rows: int = 100) -> ParsedDocument:
-    return asyncio.run(XlsxParser(max_table_rows=max_rows).parse(file_type="xlsx", raw=_save(wb)))
+    parser = XlsxParser(max_table_rows=max_rows)
+    source = DocumentSource(file_type="xlsx", raw=_save(wb))
+    return asyncio.run(parser.parse(source=source))
 
 
 # ==================== 结构：表名标题 + 表格 ====================

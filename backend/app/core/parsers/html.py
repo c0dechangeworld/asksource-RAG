@@ -7,21 +7,22 @@
 - 行内标签(b/a/span/…)不改缓冲归属，文本自然并入当前块；br 记作空格。
 - script/style 整段跳过（噪声）。
 
-编码由 decode_text 兜住；page_* 恒 None（PaginationKind.NONE，HTML 无固定分页）。
+编码由 read_text 兜住（路径优先、字节兜底）；page_* 恒 None（PaginationKind.NONE，HTML 无固定分页）。
 """
 from __future__ import annotations
 
 from html.parser import HTMLParser
 
 from app.core.parsers._util import (
-    decode_text,
     join_path,
     push_heading,
+    read_text,
     table_blocks_from_grid,
 )
 from app.services.document_processor import (
     BlockKind,
     DocumentParser,
+    DocumentSource,
     ParsedBlock,
     ParsedDocument,
 )
@@ -160,9 +161,9 @@ class HtmlParser(DocumentParser):
     def __init__(self, *, max_table_rows: int = 100) -> None:
         self._max_rows = max(1, max_table_rows)
 
-    async def parse(self, *, file_type: str, raw: bytes) -> ParsedDocument:
+    async def parse(self, *, source: DocumentSource) -> ParsedDocument:
         collector = _BlockCollector(max_rows=self._max_rows)
-        collector.feed(decode_text(raw))
+        collector.feed(await read_text(source))
         collector._flush_para()  # noqa: SLF001 - 收尾残留段落
 
         blocks = collector.blocks

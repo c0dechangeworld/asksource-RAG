@@ -59,6 +59,8 @@
       版面下阅读序由 GNN 保证，单栏下退化风险仅在标记数≠候选数时存在。
     - 准扫描页整页 VLM 会丢弃（本就很薄的）文字层：页码/图注碎片可能不见，
       由 VLM 输出通常包含图中文字兜底。
+    - chunks 仍是一次性全量产出（版面引擎需全文上下文）：分批喂引擎可再压峰值，
+      代价是跨页版面判断（标题层级/页眉识别/跨页表格）未实测，不动。
 
 组合路线（不重复造轮子）：
 - 文本页：pymupdf4llm.to_markdown(page_chunks=True) 自带版面分析（字号/锚点推断标题
@@ -71,6 +73,9 @@
   碎块（Word 行号进文字层）在块级删除；D 双栏换行被劈成两半的同级标题行合并续接；
   E 封面页与 PDF 元数据 title 同文的标题行降级（文档名被封面字号推成顶级标题）。
 - 未注入提取器的扫描页抛 ScannedPageError，绝不静默丢页；纯空白页跳过不报错。
+- 中间产物生命周期（内存契约）：整页 PNG 仅在提取器在场时渲染（无人消费不烧字节），
+  逐页消费后即 pop；裁剪图按 cid 取出即弃——两者驻留都不随页数/候选数累积。
+  路由判据因此与字节解耦：_extract 额外返回 routed（整页路由页号集合）。
 - fitz/pymupdf4llm 是 CPU 密集的同步调用（layout 引擎含模型推理），统一 asyncio.to_thread
   移出事件循环，避免阻塞 2C4G 单机上的请求处理。
 - 加密/损坏的 PDF 显式抛 ValueError，交编排层置 status=failed。
@@ -95,6 +100,7 @@ from app.core.parsers.md import md_lines_to_blocks
 from app.services.document_processor import (
     BlockKind,
     DocumentParser,
+    DocumentSource,
     ParsedBlock,
     ParsedDocument,
     PaginationKind,
@@ -450,19 +456,36 @@ def _pair_markers(
     return pairs, tail
 
 
+def _open_pdf(target: str | bytes):
+    """文件目标 → pymupdf Document：路径交 pymupdf（按需读盘，整份字节不常驻），字节走 stream。
+
+    延迟导入与错误口径与旧实现一致（损坏即 ValueError，由编排层置 failed）。
+    """
+    import pymupdf  # 延迟导入，理由见 _extract
+
+    try:
+        return pymupdf.open(target) if isinstance(target, str) else pymupdf.open("pdf", target)
+    except Exception as exc:
+        raise ValueError(f"PDF 无法打开（文件可能已损坏）: {exc}") from exc
+
+
 def _extract(
-    raw: bytes, *, scan_dpi: int, with_extractor: bool = False, render_inline: bool = False
+    target: str | bytes, *, scan_dpi: int, with_extractor: bool = False, render_inline: bool = False
 ) -> dict[str, Any]:
     """同步重活（在线程里跑）：一次页面遍历完成 版式提取 + 页级路由 + 内容图筛选/图注/裁剪。
 
-    返回 {"chunks", "pngs", "page_count", "doc_title", "candidates", "clips", "markers",
-    "furniture", "skipped_decorative"}：
+    返回 {"chunks", "pngs", "routed", "page_count", "doc_title", "candidates", "clips",
+    "markers", "furniture", "skipped_decorative"}：
     - chunks：pymupdf4llm page_chunks=True 的逐页 dict 列表（'text' + 'metadata.page_number'）；
-    - pngs：整页路由页（②a 扫描页 ∪ ②b 准扫描页且 with_extractor）→ 整页 PNG@scan_dpi；
-      准扫描页未注入提取器时不入 pngs（退回候选占位，保护止血路径不抛错）；
+    - routed：整页路由页号集合（②a 扫描页 ∪ ②b 准扫描页且 with_extractor）——判据与字节分离，
+      未注入提取器时只记账不渲染（pngs 为空），parse 据 routed 照抛 ScannedPageError；
+    - pngs：整页路由页的整页 PNG@scan_dpi，仅注入提取器时渲染（无人消费就不驻留内存），
+      parse 逐页消费后即删；准扫描页未注入提取器时不入 routed（退回候选占位，保护止血路径不抛错）；
     - candidates：混合页内容图清单 [{"cid","page","bbox","xref","ratio","caption"}]；
     - clips：候选裁剪 PNG@_INLINE_DPI，按 cid 键（仅 render_inline=True 时渲染——
       止血路径零渲染开销）。cid 而非 (page,xref) 作键：xref 缺失(-1)的图同页可多张不撞车。
+      每 cid 在主循环恰好消费一次（pairs/tail 二分），_flow_candidate 取出即 pop，驻留
+      从“整篇候选总量”压到“单张”。
 
     每页的 get_text/get_image_info 只发生一次（收集后全部判定基于内存数据），
     get_text("blocks") 仅对有候选的混合页才取（图注专用）。
@@ -488,10 +511,7 @@ def _extract(
     _step("延迟导入", timings["import"])
 
     t0 = time.perf_counter()
-    try:
-        doc = pymupdf.open("pdf", raw)
-    except Exception as exc:
-        raise ValueError(f"PDF 无法打开（文件可能已损坏）: {exc}") from exc
+    doc = _open_pdf(target)
     timings["open"] = time.perf_counter() - t0
     try:
         if doc.needs_pass:
@@ -565,6 +585,7 @@ def _extract(
         }
 
         pngs: dict[int, bytes] = {}
+        routed: set[int] = set()  # 整页路由页号（判据与字节分离：无提取器时不渲染也认得出）
         candidates: list[dict[str, Any]] = []
         clips: dict[int, bytes] = {}
         skipped_decorative = 0
@@ -577,15 +598,18 @@ def _extract(
             rect = page.rect
             if not text:  # ②a 扫描页：无文字层但挂图
                 if infos:
-                    t1 = time.perf_counter()
-                    pngs[i] = page.get_pixmap(dpi=scan_dpi).tobytes("png")
-                    t_full_render += time.perf_counter() - t1
-                continue  # 空白页到此为止（无图不入 pngs），文字层页 below 处理
+                    routed.add(i)  # 无提取器时 parse 依 routed 抛 ScannedPageError，不必先烧渲染
+                    if with_extractor:  # 字节无人消费就不驻留：整页 PNG 仅在提取器在场时渲染
+                        t1 = time.perf_counter()
+                        pngs[i] = page.get_pixmap(dpi=scan_dpi).tobytes("png")
+                        t_full_render += time.perf_counter() - t1
+                continue  # 空白页到此为止（无图不入 routed），文字层页 below 处理
             if (
                 with_extractor  # ②b 准扫描页：仅注入提取器后整页路由才生效
                 and any(_is_fullpage_image(info, rect) for info in infos)  # ②b 判据：大(≥30%)且居中
                 and len(text) < _PAGE_TEXT_MAX
             ):
+                routed.add(i)
                 t1 = time.perf_counter()
                 pngs[i] = page.get_pixmap(dpi=scan_dpi).tobytes("png")
                 t_full_render += time.perf_counter() - t1
@@ -633,13 +657,14 @@ def _extract(
         _step(
             "逐页路由", timings["route_loop"],
             f"（整页渲染 {t_full_render:.2f}s 图注 {t_caption:.2f}s 裁剪 {t_clips:.2f}s）"
-            f"整页 {len(pngs)} 页 / 候选 {len(candidates)} 张 / 装饰跳过 {skipped_decorative}",
+            f"整页路由 {len(routed)} 页(渲染 {len(pngs)}) / 候选 {len(candidates)} 张 / 装饰跳过 {skipped_decorative}",
         )
     finally:
         doc.close()
     return {
         "chunks": chunks,
         "pngs": pngs,
+        "routed": routed,
         "page_count": page_count,
         "doc_title": doc_title,
         "candidates": candidates,
@@ -662,7 +687,7 @@ _PAGE_COVERAGE_MIN = 0.90  # 单页"像扫描件"的图片覆盖率下限：整�
 _VOTE_RATIO = 0.5      # 抽样页中"像扫描件"占比过半，才判整篇为扫描件
 
 
-def is_scanned_pdf(raw: bytes, *, sample_pages: int = _PAGE_SAMPLE) -> bool:
+def is_scanned_pdf(target: str | bytes, *, sample_pages: int = _PAGE_SAMPLE) -> bool:
     """判定整篇 PDF 是否为扫描件（OCR 成本闸门，非提取依据）。
 
     单页信号：图片覆盖率 > 90% 且 该页文字 < 50 → 该页"像扫描件"。
@@ -673,12 +698,7 @@ def is_scanned_pdf(raw: bytes, *, sample_pages: int = _PAGE_SAMPLE) -> bool:
     同步 CPU 调用（仅数页，开销小）；事件循环内用 asyncio.to_thread 包裹。
     损坏/加密抛 ValueError；无页文档返回 False。
     """
-    import pymupdf  # 延迟导入，理由见 _extract
-
-    try:
-        doc = pymupdf.open("pdf", raw)
-    except Exception as exc:
-        raise ValueError(f"PDF 无法打开（文件可能已损坏）: {exc}") from exc
+    doc = _open_pdf(target)
     try:
         if doc.needs_pass:
             raise ValueError("PDF 已加密（需要密码），无法判定是否扫描件")
@@ -776,7 +796,7 @@ class PdfParser(DocumentParser):
             settings.vlm_trigger_min_chars if vlm_min_chars is None else vlm_min_chars
         )
 
-    async def parse(self, *, file_type: str, raw: bytes) -> ParsedDocument:
+    async def parse(self, *, source: DocumentSource) -> ParsedDocument:
         t_total0 = time.perf_counter()
 
         def _plog(name: str, dt: float, detail: str = "") -> None:
@@ -788,9 +808,10 @@ class PdfParser(DocumentParser):
 
         t1 = time.perf_counter()
         # _extract：②路由/③筛选/④图注/⑤裁剪/⑧标记 的单遍 CPU 重活（线程内跑）
+        # resolve()：有本地形态就给路径（pymupdf 按需读盘），否则才是整份字节
         res = await asyncio.to_thread(
             _extract,
-            raw,
+            await source.resolve(),
             scan_dpi=self._scan_dpi,
             with_extractor=self._extractor is not None,
             # 裁剪 PNG 的两位消费者，任一在场才值得渲染（⑤）
@@ -798,6 +819,7 @@ class PdfParser(DocumentParser):
         )
         t_extract = time.perf_counter() - t1  # 含线程排队；线程内分阶段见 res["timings"]
         chunks, pngs, page_count = res["chunks"], res["pngs"], res["page_count"]
+        routed = res["routed"]  # 整页路由页号：与字节解耦，未渲染时也判得出（止血期抛错靠它）
         doc_title = res.get("doc_title", "")  # E 首页文档名降级判据（元数据 title，多为空）
         markers_by_page = res["markers"]
         _plog("线程提取", t_extract, f"（{page_count} 页，阶段明细见上方 ▶ 行）")
@@ -824,7 +846,7 @@ class PdfParser(DocumentParser):
             nonlocal placeholders, ocr_filled, needs_vlm_count, extracted_inline
             out: list[ParsedBlock] = []
             tableish = _is_table_caption(c["caption"])  # ⑦a 表注短路：表/图表/Table 开头→无条件升级
-            png = res["clips"].get(c["cid"])
+            png = res["clips"].pop(c["cid"], None)  # 每 cid 全程恰好消费一次：取出即弃，驻留不累积
             ocr_text = ""
             if self._ocr is not None and png is not None:
                 t2 = time.perf_counter()
@@ -888,18 +910,21 @@ class PdfParser(DocumentParser):
         for idx, chunk in enumerate(chunks, start=1):
             page_no = int((chunk.get("metadata") or {}).get("page_number") or idx)
             md = chunk.get("text", "")
-            if page_no in pngs:  # 整页路由页：版面推断结果无意义，以视觉提取为准
+            if page_no in routed:  # 整页路由页：版面推断结果无意义，以视觉提取为准
                 if self._extractor is None:
                     raise ScannedPageError(
                         f"PDF 第 {page_no} 页为扫描件（无文字层）：需配置视觉提取器后重新摄取"
                     )
                 t2 = time.perf_counter()
-                md = await self._extractor.extract_markdown(png=pngs[page_no], page_no=page_no)  # ② 整页视觉转写
+                # 逐页消费即删：整页 PNG 只在这一页的提取里被读，留着只会跟到全书结束
+                md = await self._extractor.extract_markdown(
+                    png=pngs.pop(page_no), page_no=page_no
+                )  # ② 整页视觉转写
                 dt = time.perf_counter() - t2
                 t_vlm += dt
                 vlm_calls += 1
                 scanned_pages += 1
-                _plog(f"第{page_no}页 整页VLM", dt, f"（{vlm_calls}/{len(pngs)}）")
+                _plog(f"第{page_no}页 整页VLM", dt, f"（{vlm_calls}/{len(routed)}）")
 
             # ⑧ 位置还原：候选图按标记行分段插入正文之间；整页路由页不用原始 chunk
             # 的标记（md 已被 VLM 输出替代，且两路互斥后本无候选）
@@ -908,7 +933,7 @@ class PdfParser(DocumentParser):
                 demoted = _demote_doc_title(lines, doc_title)
                 doc_title_demoted += sum(1 for a, b in zip(lines, demoted) if a != b)
                 lines = demoted
-            if page_no in pngs:
+            if page_no in routed:
                 pairs: list[tuple[int, dict[str, Any]]] = []
                 tail = cand_by_page.get(page_no, [])
             else:

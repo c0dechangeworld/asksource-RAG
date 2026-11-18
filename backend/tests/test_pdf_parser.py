@@ -7,6 +7,8 @@
 - 准扫描页（文字层薄+大居中图）→ 注入提取器后整页路由，未注入退回候选占位不炸止血路径；
 - 混合页内容图分级漏斗：图注锚定 → OCR 文本进块 → 字数超阈才升级 VLM（行为表四行逐验）；
   未注入提取器落占位 IMAGE 块（小图过滤/重复 xref 装饰图跳过），注入后走裁剪 PNG 真提取；
+- 中间产物生命周期：无提取器时扫描页只记页号不渲染整页 PNG；整页/裁剪图消费即删，
+  驻留不随页数·候选数累积；
 - 加密/损坏显式 ValueError（编排层兜 failed）。
 
 运行（在 backend 目录）：
@@ -24,6 +26,7 @@ import pytest
 from app.core.parsers.pdf import PdfParser, is_scanned_pdf
 from app.services.document_processor import (
     BlockKind,
+    DocumentSource,
     OcrEngine,
     PaginationKind,
     ParsedDocument,
@@ -33,7 +36,7 @@ from app.services.document_processor import (
 
 
 def _parse(parser: PdfParser, raw: bytes) -> ParsedDocument:
-    return asyncio.run(parser.parse(file_type="pdf", raw=raw))
+    return asyncio.run(parser.parse(source=DocumentSource(file_type="pdf", raw=raw)))
 
 
 def _text_pdf() -> bytes:
@@ -164,6 +167,78 @@ def test_blank_page_without_image_is_skipped_not_error():
     doc = _parse(PdfParser(), raw)
     assert doc.metadata["page_count"] == 2
     assert [b.page_start for b in doc.blocks] == [1]
+
+
+# ==================== 中间产物生命周期（无人消费不渲染、消费即删） ====================
+def test_scanned_pages_are_not_rendered_without_extractor():
+    """止血装配（不注提取器）下扫描页只记页号：整页 PNG 一字节都不该驻留。
+
+    旧行为是先烧渲染再在 parse 里抛错——那笔字节没有任何消费者（生产不注提取器）。
+    本条钉住新契约；抛错本身由 test_scan_page_without_extractor_raises 守住。
+    """
+    from app.core.parsers.pdf import _extract
+
+    res = _extract(_scan_pdf(with_text_page=True), scan_dpi=200, with_extractor=False)
+
+    assert res["routed"] == {2}  # 判据仍在（parse 靠它抛 ScannedPageError）
+    assert not res["pngs"]  # 但字节没渲染
+
+
+def test_scanned_pages_are_rendered_when_extractor_present():
+    """有消费者时才渲染：注入提取器后整页 PNG 照旧产出（行为不变）。"""
+    from app.core.parsers.pdf import _extract
+
+    res = _extract(_scan_pdf(with_text_page=True), scan_dpi=200, with_extractor=True)
+
+    assert set(res["pngs"]) == {2}
+    assert res["pngs"][2][:4] == b"\x89PNG"
+
+
+def _spy_extract(monkeypatch, captured: dict):
+    """包一层真 _extract：记下返回时的 res 对象与其当时的字节量。"""
+    from app.core.parsers import pdf as pdf_mod
+
+    real = pdf_mod._extract
+
+    def spy(target, **kwargs):
+        res = real(target, **kwargs)
+        captured["res"] = res
+        captured["pngs_at_return"] = {k: len(v) for k, v in res["pngs"].items()}
+        captured["clips_at_return"] = {k: len(v) for k, v in res["clips"].items()}
+        return res
+
+    monkeypatch.setattr(pdf_mod, "_extract", spy)
+
+
+def test_parse_frees_full_page_pngs_as_consumed(monkeypatch):
+    """整页路由图逐页交出去就删：parse 结束后 res["pngs"] 应为空。"""
+    seen: dict = {}
+    _spy_extract(monkeypatch, seen)
+    stub = _StubExtractor()
+
+    _parse(PdfParser(scan_extractor=stub), _scan_pdf(with_text_page=True))
+
+    assert set(seen["pngs_at_return"]) == {2} and seen["pngs_at_return"][2] > 0  # 先真渲染过
+    assert stub.calls and stub.calls[0][1] > 0
+    assert not seen["res"]["pngs"]  # 消费完不留
+
+
+def test_parse_pops_clip_after_each_candidate(monkeypatch):
+    """裁剪图按 cid 取出即弃：候选全过完 OCR 后 res["clips"] 应为空。
+
+    这是本项改造的主收益：旧链把整篇候选的 PNG 全部关在 dict 里跟到全书结束，
+    而每 cid 在 pairs/tail 里恰好消费一次，完全不必那样驻留。
+    """
+    seen: dict = {}
+    _spy_extract(monkeypatch, seen)
+    ocr = _StubOcr("two words")
+
+    _parse(PdfParser(ocr_engine=ocr), _one_image_pdf())
+
+    assert ocr.calls == 1
+    # 先真渲染过才有“之后被释放”可证（不注 OCR 的止血路径本就不渲染裁剪图）
+    assert seen["clips_at_return"] and all(v > 0 for v in seen["clips_at_return"].values())
+    assert not seen["res"]["clips"]
 
 
 # ==================== 混合页内容图（占位止血 + OCR/VLM 分级漏斗） ====================
@@ -952,8 +1027,9 @@ def test_real_sample_candidates_only_from_text_pages():
     )
     assert not res["clips"]  # 止血路径零渲染开销
     cand_pages = {c["page"] for c in res["candidates"]}
-    assert not (cand_pages & set(res["pngs"]))  # 整页路由页不入候选（两路互斥）
-    assert len(res["pngs"]) == 0        # 全文字层：无扫描/准扫描整页路由
+    assert not (cand_pages & res["routed"])  # 整页路由页不入候选（两路互斥）
+    assert not res["routed"]          # 全文字层：无扫描/准扫描整页路由
+    assert not res["pngs"]            # 随之零整页渲染驻留
     assert len(res["candidates"]) == 5  # p1/p6/p7 三图 + p7 环形徽标（短边豁免）+ p8 批注截图
     # 徽标 xref 虽跨 3 页复用，但各页位置/尺寸不同 → 内容而非页眉，装饰计数归零
     assert res["skipped_decorative"] == 0

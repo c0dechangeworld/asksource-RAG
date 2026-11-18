@@ -17,11 +17,16 @@ from pptx.util import Inches
 
 from app.core.parsers import get_parser
 from app.core.parsers.pptx import PptxParser, _iter_leaf_shapes
-from app.services.document_processor import BlockKind, PaginationKind, ParsedDocument
+from app.services.document_processor import (
+    BlockKind,
+    DocumentSource,
+    PaginationKind,
+    ParsedDocument,
+)
 
 
 def _parse(raw: bytes) -> ParsedDocument:
-    return asyncio.run(PptxParser().parse(file_type="pptx", raw=raw))
+    return asyncio.run(PptxParser().parse(source=DocumentSource(file_type="pptx", raw=raw)))
 
 
 def _save(prs: Presentation) -> bytes:

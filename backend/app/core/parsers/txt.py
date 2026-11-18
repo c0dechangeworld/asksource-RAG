@@ -7,10 +7,11 @@ from __future__ import annotations
 
 import re
 
-from app.core.parsers._util import decode_text
+from app.core.parsers._util import read_text
 from app.services.document_processor import (
     BlockKind,
     DocumentParser,
+    DocumentSource,
     ParsedBlock,
     ParsedDocument,
 )
@@ -22,8 +23,8 @@ _PARA_SPLIT = re.compile(r"\n[ \t]*\n+")
 class TxtParser(DocumentParser):
     """txt → ParsedDocument。"""
 
-    async def parse(self, *, file_type: str, raw: bytes) -> ParsedDocument:
-        text = decode_text(raw)
+    async def parse(self, *, source: DocumentSource) -> ParsedDocument:
+        text = await read_text(source)
         blocks: list[ParsedBlock] = []
         for para in _PARA_SPLIT.split(text):
             cleaned = para.strip()

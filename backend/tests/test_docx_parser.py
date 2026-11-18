@@ -17,7 +17,7 @@ from docx import Document
 
 from app.core.parsers import get_parser
 from app.core.parsers.docx import DocxParser, _to_markdown_table
-from app.services.document_processor import BlockKind, ParsedDocument
+from app.services.document_processor import BlockKind, DocumentSource, ParsedDocument
 
 SEP = " > "
 
@@ -37,7 +37,7 @@ def _sample_bytes() -> bytes:
 
 
 def _parse(raw: bytes) -> ParsedDocument:
-    return asyncio.run(DocxParser().parse(file_type="docx", raw=raw))
+    return asyncio.run(DocxParser().parse(source=DocumentSource(file_type="docx", raw=raw)))
 
 
 def _build_doc(paragraphs_and_tables) -> bytes:

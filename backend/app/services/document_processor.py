@@ -15,6 +15,9 @@ parsers/splitters/embedding/vector_indexer）；后半部 DocumentProcessor/inge
 - 四阶段是**可插拔适配器**（DocumentParser / TextSplitter / Embedder / VectorIndexer），
   其具体实现置于 app/core（与 file_store、vector_store 同级的"外部能力适配层"）；
   装配侧对 core 的 import 一律延迟到函数内，避免载入期环依赖（同 get_parser 模式）。
+- 内存契约（阶段①）：编排层递给解析器的是 DocumentSource（文件在哪），不是文件字节——
+  二进制库按路径增量读盘、文本类嗅编码直读 str，整份字节只是"无本地形态"时的兜底；
+  大文档另受进程内信号量限并发（见 _memory_gate），因为摄取跑在 API 进程里。
 - 降级契约（与 vector_store 的"优雅 no-op"同源）：MILVUS_URI 未配置 → 向量层未启用，
   流水线照跑，只跳嵌入与 Milvus 写（切片落 MySQL、vector_id NULL）；向量层启用但
   DASHSCOPE_API_KEY 缺失 → 装配期显式报错置 failed，静默不写向量是检索质量陷阱。
@@ -24,15 +27,23 @@ parsers/splitters/embedding/vector_indexer）；后半部 DocumentProcessor/inge
 """
 from __future__ import annotations
 
+import asyncio
 import logging
+import time
+import weakref
 from abc import ABC, abstractmethod
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import settings
 from app.models.kb_document import DocStatus, KbDocument
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
 
 logger = logging.getLogger(__name__)
 
@@ -122,15 +133,75 @@ class ChunkDraft:
 
 
 # ==================== 阶段①：解析文档 ====================
+@dataclass(slots=True)
+class DocumentSource:
+    """解析阶段的输入契约：**文件在哪**，不是**文件是什么**。
+
+    出身：原契约是 `parse(file_type=..., raw: bytes)`，逼编排层先把整个文件读回内存——
+    上限（settings.upload_max_bytes）以内还好，越接近上限越危险：`bytearray` 累计 +
+    `bytes()` 复制就是两份原文件，而底层库本可按路径增量读盘。故契约下移到源描述符，
+    由各阶段按需选择最省内存的取用方式（见 resolve / read_bytes / local_path）。
+
+    两种来源，必须且只能给一个：
+    - `key`：已落在 file_store 的文件（生产路径）。后端能给本地路径就给路径，
+      给不了（对象存储等）才退回整份字节；
+    - `raw`：内存里已有的字节（测试与“手上就有内容”的调用方）。此时不假装自己有路径。
+    """
+
+    file_type: str
+    key: str | None = None
+    raw: bytes | None = None
+
+    def __post_init__(self) -> None:
+        if (self.key is None) == (self.raw is None):
+            raise ValueError("DocumentSource 需要且只需要 key / raw 之一")
+
+    async def local_path(self) -> str | None:
+        """可直读的本地文件路径；无本地形态（仅有 raw / 远端后端未落地）→ None。
+
+        返回 str 而非 Path：下游各库的“文件名”入参一律收 str 最稳（python-docx 对
+        Path 的支持依版本而异），且这里只是把位置转告出去，不表达任何文件系统语义。
+        """
+        if self.raw is not None or not self.key:
+            return None
+        from app.core.file_store import get_storage  # 延迟 import：装配期不拉存储层（同 get_parser 约定）
+
+        path = await get_storage().local_path(self.key)
+        return str(path) if path is not None else None
+
+    async def read_bytes(self) -> bytes:
+        """整份字节。兜底取法：二进制解析器应优先 resolve() 拿路径，别走这里。"""
+        if self.raw is not None:
+            return self.raw
+        from app.core.file_store import get_storage
+
+        assert self.key is not None  # __post_init__ 已保证 key/raw 恰有其一
+        buf = bytearray()
+        async for piece in get_storage().read_stream(self.key):
+            buf.extend(piece)
+        return bytes(buf)
+
+    async def resolve(self) -> str | bytes:
+        """给二进制库的最省内存取用形态：本地路径（str）优先，否则整份字节。
+
+        返回值不直接塞给库：PyMuPDF 收 str/bytes 两者，python-docx/pptx/openpyxl 只
+        收“路径或文件对象”，字节得先包成 stream—转换口在 _util.as_library_arg。
+        拿到路径时原文件字节不常驻，峰值由库的内部增量行为决定。
+        """
+        path = await self.local_path()
+        return path if path is not None else await self.read_bytes()
+
+
 class DocumentParser(ABC):
-    """解析文档：原始文件字节 → ParsedDocument。按 file_type 选择不同实现。"""
+    """解析文档：文件源 → ParsedDocument。按 source.file_type 选择不同实现。"""
 
     @abstractmethod
-    async def parse(self, *, file_type: str, raw: bytes) -> ParsedDocument:
-        """把原始字节解析为规范化块序列(ParsedDocument.blocks)。
+    async def parse(self, *, source: DocumentSource) -> ParsedDocument:
+        """把源指向的文件解析为规范化块序列(ParsedDocument.blocks)。
 
         约定：解析失败（损坏格式、缺依赖）应抛出异常，由编排层捕获并置 status=failed，
-        绝不返回半成品文本。raw 由上层从 file_store 读回后传入，解析器不自行寻址文件。
+        绝不返回半成品文本。寻址仍归上层：解析器只对 source 给的能力提问
+        （resolve/read_bytes），**绝不自行拼路径或 import 存储后端**。
         """
         raise NotImplementedError
 
@@ -366,10 +437,13 @@ class DocumentProcessor:
             return
 
         try:
-            # ① 解析：流式读回原始字节（上限 upload_max_bytes，50MB 级可整体入内存）
+            # ① 解析：只把“文件在哪”交给解析器（DocumentSource），由各格式按需选最省内存的
+            # 取法：二进制库按路径增量读盘、文本类嗅编码直读 str；体积上限仍由
+            # settings.upload_max_bytes 在上传侧兜住（量级随部署配置变，注释不写死数字）
             await self._advance(doc, DocStatus.PARSING)
-            raw = await self._read_raw(doc)
-            parsed = await self.parser.parse(file_type=doc.file_type, raw=raw)
+            parsed = await self.parser.parse(
+                source=DocumentSource(file_type=doc.file_type, key=doc.file_path)
+            )
 
             # ② 切分（纯函数，无 IO）
             await self._advance(doc, DocStatus.CHUNKING)
@@ -400,14 +474,6 @@ class DocumentProcessor:
         doc.status = status
         await self._session.commit()
 
-    async def _read_raw(self, doc: KbDocument) -> bytes:
-        from app.core.file_store import get_storage
-
-        buf = bytearray()
-        async for chunk in get_storage().read_stream(doc.file_path):
-            buf.extend(chunk)
-        return bytes(buf)
-
     async def _mark_failed(self, doc: KbDocument, exc: Exception) -> None:
         """置 failed + 透出给用户的原因；会话已坏时只记日志，不再抱期望写库。"""
         doc.status = DocStatus.FAILED
@@ -420,6 +486,52 @@ class DocumentProcessor:
 
 
 # ==================== 通用作业入口 ====================
+# ---- 大文档并发闸门（内存保护）----
+# 信号量必须按事件循环分桶：3.10+ 的锁类在首次 await 时绑定当前 loop，事后跨 loop 使用
+# 会报 "attached to a different loop"——而测试里每个 asyncio.run 都是一个新 loop。
+# WeakKeyDictionary 让 loop 回收时闸门随之消失，不往已关的 loop 上挂强引用。
+_gates: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, tuple[int, asyncio.Semaphore]] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _large_gate() -> asyncio.Semaphore:
+    """当前事件循环的大文档信号量；并发上限变了就重建（旧许可由在途任务自行归还）。"""
+    limit = max(1, settings.ingest_large_concurrency)
+    loop = asyncio.get_running_loop()
+    entry = _gates.get(loop)
+    if entry is not None and entry[0] == limit:
+        return entry[1]
+    if entry is not None and entry[1].locked():
+        logger.warning("摄取大文档并发上限由 %d 改为 %d，在途任务仍用旧闸门", entry[0], limit)
+    sem = asyncio.Semaphore(limit)
+    _gates[loop] = (limit, sem)
+    return sem
+
+
+@asynccontextmanager
+async def _memory_gate(file_size: int) -> "AsyncIterator[None]":
+    """大文档共用进程内信号量；小文档直接过（不为它付锁成本，也不让它排在大文档后面）。
+
+    真实边界：本闸门只在**本进程本事件循环**内生效——uvicorn 开 n 个 worker 时
+    全局大文档并发上限就是 n×ingest_large_concurrency，要真隔离得换独立 worker。
+    排队不占 DB 连接（会话已在上层持有，但 MySQL 连接是 per-query 归还的）。
+    """
+    threshold = settings.ingest_large_file_bytes
+    if threshold <= 0 or file_size < threshold:
+        yield
+        return
+    sem = _large_gate()
+    t0 = time.perf_counter()
+    async with sem:
+        waited = time.perf_counter() - t0
+        if waited > 0.1:  # 闸门真拦到了人，得在日志里看得见（否则只表现为一篇格外慢）
+            logger.info(
+                "摄取闸门等待 %.1fs（大文档并发上限=%d）", waited, settings.ingest_large_concurrency
+            )
+        yield
+
+
 async def ingest_document_pipeline(document_id: int, *, session: AsyncSession | None = None) -> None:
     """摄取作业的统一入口：upload(immediate_index) 与 ingest 两个端点、后台/Celery 都复用它。
 
@@ -489,4 +601,7 @@ async def _run_with_session(session: AsyncSession, document_id: int) -> None:
     processor = DocumentProcessor(
         session, parser=parser, splitter=splitter, embedder=embedder, indexer=indexer
     )
-    await processor.ingest_document(document_id=document_id)
+    # 闸门围整条作业而非只围解析：解析块流、切片草稿与向量列三者共存到入库才释放；
+    # 嵌入的网络等待也在闸门内，那是拿内存安全换吞吐、当前量级下可接受的代价
+    async with _memory_gate(doc.file_size):
+        await processor.ingest_document(document_id=document_id)

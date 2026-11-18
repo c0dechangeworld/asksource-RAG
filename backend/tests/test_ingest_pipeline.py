@@ -33,6 +33,7 @@ from app.services.document_processor import (
     ChunkDraft,
     DocumentParser,
     DocumentProcessor,
+    DocumentSource,
     Embedder,
     ParsedBlock,
     ParsedDocument,
@@ -48,9 +49,11 @@ class FakeParser(DocumentParser):
         self._parsed = parsed or ParsedDocument(blocks=[])
         self._exc = exc
         self.calls = 0
+        self.sources: list[DocumentSource] = []
 
-    async def parse(self, *, file_type: str, raw: bytes) -> ParsedDocument:
+    async def parse(self, *, source: DocumentSource) -> ParsedDocument:
         self.calls += 1
+        self.sources.append(source)  # 供断言编排层递的是 key（文件在哪），不是整份字节
         if self._exc:
             raise self._exc
         return self._parsed
@@ -101,9 +104,15 @@ def make_doc(status: str = DocStatus.PENDING) -> KbDocument:
 
 def make_storage(monkeypatch, raw: bytes) -> None:
     storage = SimpleNamespace(
-        read_stream=lambda key, chunk_size=0: _one_shot(raw)
+        read_stream=lambda key, chunk_size=0: _one_shot(raw),
+        # 假存储无本地形态（与远端后端同语义）：要字节只能走 read_stream
+        local_path=lambda key: _no_local(),
     )
     monkeypatch.setattr("app.core.file_store.get_storage", lambda: storage)
+
+
+async def _no_local():
+    return None
 
 
 async def _one_shot(raw: bytes):
@@ -136,6 +145,11 @@ def test_happy_path_status_sequence(monkeypatch):
     p, seen = build_processor(doc, monkeypatch, parser=parser, embedder=emb, indexer=idx)
 
     asyncio.run(p.ingest_document(document_id=1))
+
+    # 编排层递的是“文件在哪”（key）而不是整份字节：内存取法由解析器自己选
+    assert parser.sources[0].key == doc.file_path
+    assert parser.sources[0].raw is None
+    assert parser.sources[0].file_type == doc.file_type
 
     assert seen == ["parsing", "chunking", "embedding", "ready"]
     assert doc.status == DocStatus.READY and doc.chunk_count == 1

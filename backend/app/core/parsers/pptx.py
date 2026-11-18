@@ -15,16 +15,16 @@
 """
 from __future__ import annotations
 
-import io
-
 from pptx import Presentation
 from pptx.enum.shapes import MSO_SHAPE_TYPE
 from pptx.oxml.ns import qn
 
+from app.core.parsers._util import as_library_arg
 from app.core.parsers._util import to_markdown_table as _to_markdown_table
 from app.services.document_processor import (
     BlockKind,
     DocumentParser,
+    DocumentSource,
     PaginationKind,
     ParsedBlock,
     ParsedDocument,
@@ -34,8 +34,9 @@ from app.services.document_processor import (
 class PptxParser(DocumentParser):
     """pptx → ParsedDocument。依赖 python-pptx；损坏文件抛异常交编排层置 failed。"""
 
-    async def parse(self, *, file_type: str, raw: bytes) -> ParsedDocument:
-        prs = Presentation(io.BytesIO(raw))
+    async def parse(self, *, source: DocumentSource) -> ParsedDocument:
+        # 递路径而非字节：python-pptx 自己开 zip、按需解 slide XML，整份文件字节不常驻
+        prs = Presentation(as_library_arg(await source.resolve()))
 
         blocks: list[ParsedBlock] = []
         for slide_index, slide in enumerate(prs.slides, start=1):

@@ -15,16 +15,16 @@
 """
 from __future__ import annotations
 
-import io
 from datetime import date, datetime, time
 from typing import Any
 
 from openpyxl import load_workbook
 
-from app.core.parsers._util import table_blocks_from_grid
+from app.core.parsers._util import as_library_arg, table_blocks_from_grid
 from app.services.document_processor import (
     BlockKind,
     DocumentParser,
+    DocumentSource,
     ParsedBlock,
     ParsedDocument,
 )
@@ -37,8 +37,11 @@ class XlsxParser(DocumentParser):
         # 单个工作表内，每个 TABLE 块最多承载的数据行数（不含重复表头）。
         self._max_rows = max(1, max_table_rows)
 
-    async def parse(self, *, file_type: str, raw: bytes) -> ParsedDocument:
-        wb = load_workbook(io.BytesIO(raw), read_only=True, data_only=True)
+    async def parse(self, *, source: DocumentSource) -> ParsedDocument:
+        # read_only 本就是逐行流式；递路径再省掉“先把整工作簿字节读进内存”那一步
+        wb = load_workbook(
+            as_library_arg(await source.resolve()), read_only=True, data_only=True
+        )
         blocks: list[ParsedBlock] = []
         try:
             for sheet in wb.worksheets:

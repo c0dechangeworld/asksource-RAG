@@ -14,7 +14,6 @@
 """
 from __future__ import annotations
 
-import io
 import re
 
 from docx import Document
@@ -22,10 +21,12 @@ from docx.oxml.ns import qn
 from docx.table import Table
 from docx.text.paragraph import Paragraph
 
-from app.core.parsers._util import PATH_SEP, to_markdown_table as _to_markdown_table
+from app.core.parsers._util import PATH_SEP, as_library_arg
+from app.core.parsers._util import to_markdown_table as _to_markdown_table
 from app.services.document_processor import (
     BlockKind,
     DocumentParser,
+    DocumentSource,
     ParsedBlock,
     ParsedDocument,
 )
@@ -37,8 +38,9 @@ _HEADING_RE = re.compile(r"^\s*(?:heading|标题)\s*([1-9])", re.IGNORECASE)
 class DocxParser(DocumentParser):
     """docx → ParsedDocument。依赖 python-docx；损坏文件会抛异常交编排层置 failed。"""
 
-    async def parse(self, *, file_type: str, raw: bytes) -> ParsedDocument:
-        doc = Document(io.BytesIO(raw))
+    async def parse(self, *, source: DocumentSource) -> ParsedDocument:
+        # 递路径而非字节：python-docx 自己开 zip 按需解条目，整份文件不常驻内存
+        doc = Document(as_library_arg(await source.resolve()))
     
         blocks: list[ParsedBlock] = []
         stack: list[tuple[int, str]] = []  # 标题栈：(level, text)，用于拼 section_path

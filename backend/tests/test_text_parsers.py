@@ -17,6 +17,7 @@ from app.core.parsers._util import (
     decode_text,
     join_path,
     push_heading,
+    read_text,
     table_blocks_from_grid,
 )
 from app.core.parsers.csv import CsvParser
@@ -25,11 +26,16 @@ from app.core.parsers.json import JsonParser
 from app.core.parsers.md import MarkdownParser
 from app.core.parsers.txt import TxtParser
 from app.core.splitters import HeadingAwareSplitter
-from app.services.document_processor import BlockKind, PaginationKind, ParsedDocument
+from app.services.document_processor import (
+    BlockKind,
+    DocumentSource,
+    PaginationKind,
+    ParsedDocument,
+)
 
 
 def _parse(cls, ft: str, text: str) -> ParsedDocument:
-    return asyncio.run(cls().parse(file_type=ft, raw=text.encode("utf-8")))
+    return asyncio.run(cls().parse(source=DocumentSource(file_type=ft, raw=text.encode("utf-8"))))
 
 
 def _kinds(doc: ParsedDocument) -> list[BlockKind]:
@@ -125,7 +131,7 @@ def test_csv_blank_rows_dropped():
 def test_csv_row_windowing_repeats_header():
     parser = CsvParser(max_table_rows=2)
     text = "h1,h2\n" + "\n".join(f"r{i},{i}" for i in range(5))
-    doc = asyncio.run(parser.parse(file_type="csv", raw=text.encode("utf-8")))
+    doc = asyncio.run(parser.parse(source=DocumentSource(file_type="csv", raw=text.encode("utf-8"))))
     tables = [b for b in doc.blocks if b.kind is BlockKind.TABLE]
     assert len(tables) == 3  # ceil(5/2)
     assert all(t.rows[0] == ["h1", "h2"] for t in tables)

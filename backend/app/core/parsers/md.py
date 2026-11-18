@@ -18,14 +18,15 @@ import re
 
 from app.core.parsers._util import (
     clean_heading_text,
-    decode_text,
     join_path,
     push_heading,
+    read_text,
     to_markdown_table,
 )
 from app.services.document_processor import (
     BlockKind,
     DocumentParser,
+    DocumentSource,
     ParsedBlock,
     ParsedDocument,
 )
@@ -156,8 +157,8 @@ def md_lines_to_blocks(lines: list[str], stack: list[tuple[int, str]]) -> list[P
 class MarkdownParser(DocumentParser):
     """md/markdown → ParsedDocument。"""
 
-    async def parse(self, *, file_type: str, raw: bytes) -> ParsedDocument:
-        blocks = md_lines_to_blocks(decode_text(raw).splitlines(), stack=[])
+    async def parse(self, *, source: DocumentSource) -> ParsedDocument:
+        blocks = md_lines_to_blocks((await read_text(source)).splitlines(), stack=[])
         metadata = {"source": "md", "block_count": len(blocks)}
         return ParsedDocument(blocks=blocks, metadata=metadata)
 

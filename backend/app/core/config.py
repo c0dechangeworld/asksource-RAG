@@ -85,9 +85,18 @@ class Settings(BaseSettings):
     split_min_chunk_ratio_overrides: dict[str, float] = {"pptx": 0.0}
 
     # --- 上传防护（单文件大小上限 + 扩展名白名单）---
-    upload_max_bytes: int = 50 * 1024 * 1024  # 单文件上限(字节)；0=不限。流式累计超限即中断并清理半成品
+    upload_max_bytes: int = 100 * 1024 * 1024  # 单文件上限(字节)；0=不限。流式累计超限即中断并清理半成品
     # 逗号分隔、小写去点；解析见 allowed_extension_set。空串=不设限(放行所有已派生类型)。
     upload_allowed_extensions: str = "pdf,doc,docx,ppt,pptx,xls,xlsx,csv,tsv,txt,md,html,htm,json"
+
+    # --- 摄取内存闸门（解析阶段峰值是文件大小的数倍，见 DocumentSource 注释）---
+    # 达到该字节数的文档算“大文档”：进程内限并发解析，小文档不排队、不等大文档。
+    # 为什么必须拦：摄取跑在 API 进程的 BackgroundTasks 里，几篇大文档的峰值会叠加，
+    # OOM 是一起死（服务不可用）而非排队慢（仅延迟）。0=关闭闸门。
+    ingest_large_file_bytes: int = 20 * 1024 * 1024
+    # 单进程内大文档并发上限；信号量是进程级的，多 worker 时全局峰值≈ worker 数×此值。
+    # 真要跨进程收敛得把大文档抬到独立 worker（Celery，尚未实装）。
+    ingest_large_concurrency: int = 1
 
     @field_validator("log_dir", mode="after")
     @classmethod
