@@ -30,7 +30,7 @@ export default function Sidebar({ collapsed }: Props) {
                   className={({ isActive }) =>
                     `flex items-center gap-3 rounded-md px-2.5 py-2 text-sm transition ${
                       isActive
-                        ? 'bg-indigo-50 font-medium text-indigo-700'
+                        ? 'bg-gray-200/70 font-medium text-gray-900'
                         : 'text-gray-700 hover:bg-gray-200/60'
                     } ${collapsed ? 'justify-center' : ''}`
                   }

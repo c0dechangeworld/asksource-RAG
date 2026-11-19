@@ -19,12 +19,12 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from app.core import vector_store
-from app.core.config import settings
-from app.core.file_store import FileStoreError, LocalStorage
-from app.core.parsers._util import as_library_arg, read_text
-from app.services import document_processor as dp
-from app.services.document_processor import BlockKind, DocumentSource
+from vector_service import vector_store
+from common.core.config import settings
+from common.core.file_store import FileStoreError, LocalStorage
+from chunk_service.parsers._util import as_library_arg, read_text
+from chunk_service import processor as chunk_pipeline
+from common.core.ingest_contract import BlockKind, DocumentSource
 
 
 class FakeStorage:
@@ -44,7 +44,7 @@ class FakeStorage:
 
 
 def patch_storage(monkeypatch, storage: FakeStorage) -> FakeStorage:
-    monkeypatch.setattr("app.core.file_store.get_storage", lambda: storage)
+    monkeypatch.setattr("common.core.file_store.get_storage", lambda: storage)
     return storage
 
 
@@ -188,10 +188,10 @@ def test_docx_parser_reads_through_real_local_storage(tmp_path, monkeypatch):
 
     from docx import Document
 
-    from app.core.parsers.docx import DocxParser
+    from chunk_service.parsers.docx import DocxParser
 
     store = LocalStorage(str(tmp_path))
-    monkeypatch.setattr("app.core.file_store.get_storage", lambda: store)
+    monkeypatch.setattr("common.core.file_store.get_storage", lambda: store)
     d = Document()
     d.add_heading("章标题", level=1)
     d.add_paragraph("正文一段。")
@@ -210,10 +210,10 @@ def test_pdf_parser_reads_through_real_local_storage(tmp_path, monkeypatch):
     """pymupdf 由 stream 改为路径入参：这里钉住 open(str) 确实能解同一份文档。"""
     import pymupdf
 
-    from app.core.parsers.pdf import PdfParser
+    from chunk_service.parsers.pdf import PdfParser
 
     store = LocalStorage(str(tmp_path))
-    monkeypatch.setattr("app.core.file_store.get_storage", lambda: store)
+    monkeypatch.setattr("common.core.file_store.get_storage", lambda: store)
     doc = pymupdf.open()
     page = doc.new_page()
     page.insert_text((72, 100), "Chapter One", fontsize=20)
@@ -254,7 +254,7 @@ def gate_settings(monkeypatch):
     """阈 100B、并发 1：把"大文档"降到测试尺寸，闸门语义才可观测。"""
     monkeypatch.setattr(settings, "ingest_large_file_bytes", 100)
     monkeypatch.setattr(settings, "ingest_large_concurrency", 1)
-    return dp._memory_gate
+    return chunk_pipeline._memory_gate
 
 
 def test_large_docs_are_serialized(gate_settings):
@@ -269,30 +269,33 @@ def test_small_docs_do_not_queue_behind_large(gate_settings):
 def test_threshold_zero_disables_the_gate(monkeypatch):
     monkeypatch.setattr(settings, "ingest_large_file_bytes", 0)
     monkeypatch.setattr(settings, "ingest_large_concurrency", 1)
-    assert _peak_concurrency(3, 10_000, gate=dp._memory_gate) == 3
+    assert _peak_concurrency(3, 10_000, gate=chunk_pipeline._memory_gate) == 3
 
 
 def test_concurrency_limit_is_respected(monkeypatch):
     monkeypatch.setattr(settings, "ingest_large_file_bytes", 100)
     monkeypatch.setattr(settings, "ingest_large_concurrency", 2)
-    assert _peak_concurrency(5, 10_000, gate=dp._memory_gate) == 2
+    assert _peak_concurrency(5, 10_000, gate=chunk_pipeline._memory_gate) == 2
 
 
-# ==================== 装配接线：_run_with_session 真的围了闸门 ====================
+# ==================== 装配接线：切分入口真的围了闸门 ====================
 def _assembly_doc(file_size: int) -> SimpleNamespace:
     return SimpleNamespace(
         id=1, kb_id=9, file_type="txt", file_path="kb/9/x/a.txt", file_size=file_size,
-        status=dp.DocStatus.PENDING, chunk_count=0, error_message=None,
+        status=chunk_pipeline.DocStatus.PENDING, chunk_count=0, error_message=None,
     )
 
 
 def test_run_with_session_wraps_ingest_in_memory_gate(monkeypatch):
-    """闸门尺寸取自 doc.file_size：接线错位（拿错字段/忘围）就该在这里炸。"""
+    """闸门尺寸取自 doc.file_size：接线错位（拿错字段/忘围）就该在这里炸。
+
+    闸门现在只围 chunk 服务那一段（解析才是内存大户），故驱动的是 _run_chunk_with_session。
+    """
     doc = _assembly_doc(file_size=4321)
     docs, kbs = AsyncMock(), AsyncMock()
     docs.get_by_id = AsyncMock(return_value=doc)
     kbs.get_by_id = AsyncMock(return_value=SimpleNamespace(embedding_model="m", embedding_dim=4))
-    import app.repositories.kb_repo as kb_repo
+    import common.repositories.kb_repo as kb_repo
 
     monkeypatch.setattr(kb_repo, "KbDocumentRepository", Mock(return_value=docs))
     monkeypatch.setattr(kb_repo, "KnowledgeBaseRepository", Mock(return_value=kbs))
@@ -305,18 +308,18 @@ def test_run_with_session_wraps_ingest_in_memory_gate(monkeypatch):
         seen.append(size)
         yield
 
-    monkeypatch.setattr(dp, "_memory_gate", spy_gate)
+    monkeypatch.setattr(chunk_pipeline, "_memory_gate", spy_gate)
     ran = []
 
     class SpyProcessor:
         def __init__(self, *args, **kwargs) -> None:
             pass
 
-        async def ingest_document(self, *, document_id: int) -> None:
+        async def run(self, *, document_id: int) -> None:
             ran.append(document_id)
 
-    monkeypatch.setattr(dp, "DocumentProcessor", SpyProcessor)
+    monkeypatch.setattr(chunk_pipeline, "ChunkProcessor", SpyProcessor)
 
-    asyncio.run(dp._run_with_session(AsyncMock(), 1))
+    asyncio.run(chunk_pipeline._run_chunk_with_session(AsyncMock(), 1))
 
     assert seen == [4321] and ran == [1]

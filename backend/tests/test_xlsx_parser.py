@@ -13,9 +13,9 @@ from datetime import date, datetime
 
 from openpyxl import Workbook
 
-from app.core.parsers import get_parser
-from app.core.parsers.xlsx import XlsxParser, _fmt_cell
-from app.services.document_processor import (
+from chunk_service.parsers import get_parser
+from chunk_service.parsers.xlsx import XlsxParser, _fmt_cell
+from common.core.ingest_contract import (
     BlockKind,
     DocumentSource,
     PaginationKind,

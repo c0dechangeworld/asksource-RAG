@@ -7,14 +7,9 @@
 """
 from __future__ import annotations
 
-from app.core.splitters import HeadingAwareSplitter, get_splitter, supported_strategies
-from app.services.document_processor import (
-    BlockKind,
-    ChunkDraft,
-    ParsedBlock,
-    ParsedDocument,
-    get_splitter as svc_get_splitter,
-)
+from chunk_service.splitters import HeadingAwareSplitter, get_splitter, supported_strategies
+from common.core.ingest_contract import BlockKind, ChunkDraft, ParsedBlock, ParsedDocument
+from chunk_service.processor import get_splitter as svc_get_splitter
 
 
 def _doc(*blocks: ParsedBlock) -> ParsedDocument:
@@ -73,7 +68,7 @@ def test_same_section_paragraphs_merge():
 # ==================== 表格按行拆分（续块补表头） ====================
 def test_oversized_table_splits_by_rows_with_header_pad():
     """超预算多行表：按行拆成多片，每片自带表头+分隔行，数据行无损保序。"""
-    from app.core.parsers._util import to_markdown_table
+    from chunk_service.parsers._util import to_markdown_table
 
     grid = [["col_a", "col_b"]] + [[f"r{i}", "x" * 30] for i in range(20)]
     md = to_markdown_table(grid)
@@ -167,7 +162,7 @@ def test_fallback_slice_overlap_aligns_to_cut():
 # ==================== 碎块护栏（min_chunk_ratio，Settings 驱动，默认 0.3） ====================
 def test_min_chunk_ratio_default_on_merges_tiny_sections(monkeypatch):
     """默认护栏（Settings 全局 0.3）：只有十几字的小节自动跨标题合并，不再产生碎片。"""
-    from app.core.config import settings
+    from common.core.config import settings
 
     monkeypatch.setattr(settings, "split_min_chunk_ratio", 0.3)
     doc = _doc(_text("短一。", "A"), _text("短二。", "B"), _text("短三。", "C"))
@@ -429,7 +424,7 @@ def test_max_page_span_cuts_wide_chunk():
 
 def test_continuation_flags_on_splits():
     """表格按行拆/超长回退切：首片 False、续片 True；常规装箱不置（跨节靠 section_paths）。"""
-    from app.core.parsers._util import to_markdown_table
+    from chunk_service.parsers._util import to_markdown_table
 
     grid = [["col_a", "col_b"]] + [[f"r{i}", "x" * 30] for i in range(20)]
     md = to_markdown_table(grid)
@@ -447,12 +442,14 @@ def test_continuation_flags_on_splits():
 
 def test_processor_budget_floor_guard():
     """编排层配置事故地板：chunk_size 收敛到 ≥100、overlap ≤ 预算一半；
-    切分器纯函数不受此限（单测小预算驱动装箱是合法用法，门槛在装配处）。"""
-    from app.services.document_processor import DocumentProcessor
+    切分器纯函数不受此限（单测小预算驱动装箱是合法用法，门槛在装配处）。
 
-    proc = DocumentProcessor(
-        None, parser=None, splitter=None, embedder=None, indexer=None,
-        chunk_size=5, chunk_overlap=999,
+    门槛住在 ChunkProcessor（切分那一段）：向量服务不切分，也就无从调预算。
+    """
+    from chunk_service.processor import ChunkProcessor
+
+    proc = ChunkProcessor(
+        None, parser=None, splitter=None, chunk_size=5, chunk_overlap=999,
     )
     assert proc._chunk_size == 100
     assert proc._chunk_overlap == 50
@@ -511,7 +508,7 @@ def test_overlap_clamped_below_size():
 def test_guard_exhaustion_appends_tail():
     """guard 耗尽路径不丢尾：公开纯函数允许 overlap=size-1（步长退化为 1），
     12000 字超 guard*窗口推进量，最后一段靠尾部硬贴兜底——宁超一片，不丢一字。"""
-    from app.core.splitters.heading_aware import _slice_with_overlap
+    from chunk_service.splitters.heading_aware import _slice_with_overlap
 
     text = "字" * 12000
     pieces = _slice_with_overlap(text, 50, 49)
@@ -536,7 +533,7 @@ def test_prepend_disabled():
 # ==================== 工厂契约 ====================
 def test_get_splitter_factory_dispatch():
     assert isinstance(get_splitter("heading_aware"), HeadingAwareSplitter)
-    assert isinstance(svc_get_splitter("heading_aware"), HeadingAwareSplitter)  # services 侧委托
+    assert isinstance(svc_get_splitter("heading_aware"), HeadingAwareSplitter)  # 编排侧委托（processor.get_splitter）
     assert "heading_aware" in supported_strategies()
     import pytest
 
@@ -547,7 +544,7 @@ def test_get_splitter_factory_dispatch():
 # ==================== 配置链路：Settings → 文件类型 → 护栏比例 ====================
 def test_default_ratio_follows_settings(monkeypatch):
     """构造传 None → 读 Settings 全局默认；显式值优先于 Settings。"""
-    from app.core.config import settings
+    from common.core.config import settings
 
     monkeypatch.setattr(settings, "split_min_chunk_ratio", 0.25)
     assert HeadingAwareSplitter().min_chunk_ratio == 0.25
@@ -555,8 +552,8 @@ def test_default_ratio_follows_settings(monkeypatch):
 
 
 def test_resolve_min_chunk_ratio_by_file_type(monkeypatch):
-    from app.core.config import settings
-    from app.core.splitters import resolve_min_chunk_ratio
+    from common.core.config import settings
+    from chunk_service.splitters import resolve_min_chunk_ratio
 
     monkeypatch.setattr(settings, "split_min_chunk_ratio", 0.3)
     monkeypatch.setattr(settings, "split_min_chunk_ratio_overrides", {"pptx": 0.0})
@@ -567,8 +564,8 @@ def test_resolve_min_chunk_ratio_by_file_type(monkeypatch):
 
 
 def test_get_splitter_injects_ratio_by_file_type(monkeypatch):
-    """core/services 两侧 get_splitter 传 file_type 即按类型注入；显式 kwargs 优先。"""
-    from app.core.config import settings
+    """注册表与编排两侧 get_splitter 传 file_type 即按类型注入；显式 kwargs 优先。"""
+    from common.core.config import settings
 
     monkeypatch.setattr(settings, "split_min_chunk_ratio", 0.3)
     monkeypatch.setattr(settings, "split_min_chunk_ratio_overrides", {"pptx": 0.0})
@@ -576,13 +573,13 @@ def test_get_splitter_injects_ratio_by_file_type(monkeypatch):
     assert get_splitter("heading_aware", file_type="docx").min_chunk_ratio == 0.3
     # 显式 min_chunk_ratio 覆盖类型解析
     assert get_splitter("heading_aware", file_type="pptx", min_chunk_ratio=0.5).min_chunk_ratio == 0.5
-    # services 侧同签名委托
+    # 编排侧同签名委托
     assert svc_get_splitter("heading_aware", file_type="pptx").min_chunk_ratio == 0.0
 
 
 def test_shipped_defaults_pptx_hard_boundary():
     """出厂默认（不经 monkeypatch）：pptx 走硬边界保逐页溯源，其余走全局默认。"""
-    from app.core.config import settings
+    from common.core.config import settings
 
     assert settings.split_min_chunk_ratio_overrides.get("pptx") == 0.0
     assert get_splitter(file_type="pptx").min_chunk_ratio == 0.0

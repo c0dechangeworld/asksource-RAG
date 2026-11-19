@@ -1,19 +1,21 @@
-"""摄取流水线测试：编排状态机与检查点、Embedder、vector_store 原语、MilvusChunkIndexer。
+"""摄取链路测试：两个服务各自的编排状态机与检查点、Embedder、vector_store 原语、向量索引器。
 
 覆盖点：
-- DocumentProcessor：pending→parsing→chunking→embedding→ready 的逐步提交；
-  两个检查点的落库顺序（② 行+指纹先提交，③ 每批向量回填后提交）；
-  embedder=None（向量层未启用）跳过嵌入态；异常→failed+error_message；
-  阶段异常把会话打断（pending-rollback）时也必须先回滚再把 failed 写下去；
-  指纹一致 → 续跑只补未向量化行、不重解析切分；指纹过期 → 全量重建；
-  靠后批次失败时之前批次的提交不回退；切片行的审计归属继承文档；
-  在途/已删文档幂等跳过；空切片也走 persist_chunks 清旧。
-- reset_interrupted_ingests：启动期把在途态打成 failed（不让 prepare_ingest 恒 409）。
+- ChunkProcessor（chunk 服务）：parsing→chunking→chunked 的逐步提交；检查点一的落库顺序
+  （行+行数+指纹+停点同一事务）后才触发对端；触发时的 purge 语义（重切=True、复用=False）；
+  没配下游时就地 ready；触发失败 → failed 但 ② 的成果不回收；在途/已删幂等跳过；审计继承。
+- VectorProcessor（vector 服务）：逐批 attach→commit 的检查点二；purge_vectors 先清孤儿向量；
+  指纹不符 → 报错不白嵌；embedder=None 与待嵌为空都不进 embedding 态；EMBEDDING 在途跳过。
+- 两者的共同铁律：阶段异常把会话打断（pending-rollback）时也必须先回滚再把 failed 写下去；
+  靠后批次失败时之前批次的提交不回退。
+- reset_interrupted_ingests：启动期只复位**本服务自己那段**的在途态（不让 prepare_ingest 恒 409）。
+- 作业入口装配：两个服务各自装配自己那一半，装配失败也得落在文档上让用户看见。
 - DashScopeEmbedder：分批、按 index 恢复顺序、条数/维度校验、HTTP 错误透出。
-- get_embedder：模型注册表拦截 + 缺 DASHSCOPE_API_KEY 显式报错。
+  （provider 注册表与 get_embedder 已退役：端点驱动的构造与装配测试见 test_system_settings）
 - vector_store.upsert_vectors/delete_by_doc：payload 形状、flush、过滤串、未启用 no-op。
-- MilvusChunkIndexer：先清后写、vector_id 回填=chunk_id、upsert 失败不反向清整篇、降级只落行。
+- MilvusVectorIndexer：vector_id 回填=chunk_id、upsert 失败不反向清整篇、只清向量不动行。
 
+跳服务的触发与内部鉴权不在本文件：见 tests/test_ingest_services.py。
 约定同既有测试：不用 pytest-asyncio，asyncio.run 驱动。
 运行（在 backend 目录）：
     python -m pytest tests/test_ingest_pipeline.py -v
@@ -21,7 +23,6 @@
 from __future__ import annotations
 
 import asyncio
-import itertools
 from collections.abc import Callable
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -30,29 +31,35 @@ import httpx
 import pytest
 from sqlalchemy.exc import IntegrityError, PendingRollbackError
 
-from app.core import vector_store
-from app.core.embedding import DashScopeEmbedder, EmbeddingError, get_embedder
-from app.core.config import settings
-from app.core.vector_indexer import MilvusChunkIndexer
-from app.models.kb_document import DocStatus, KbDocument
-from app.repositories.kb_repo import KbChunkRepository
-from app.services.document_processor import (
-    INGEST_PIPELINE_VERSION,
+from vector_service import vector_store
+from vector_service.embedding import DashScopeEmbedder, EmbeddingError
+from vector_service.indexer import MilvusVectorIndexer
+from common.models.kb_document import DocStatus, KbDocument
+from common.repositories.kb_repo import KbChunkRepository
+from chunk_service import processor as chunk_pipeline
+from vector_service import processor as vector_pipeline
+from common.core.ingest_contract import (
     BlockKind,
+    CHUNK_INTERRUPTED_MSG,
+    CHUNK_IN_FLIGHT,
     ChunkDraft,
     DocumentParser,
-    DocumentProcessor,
     DocumentSource,
     Embedder,
+    INGEST_PIPELINE_VERSION,
+    IN_FLIGHT_STATUSES,
     ParsedBlock,
     ParsedDocument,
     TextSplitter,
+    VECTOR_INTERRUPTED_MSG,
+    VECTOR_IN_FLIGHT,
     VectorIndexer,
-    _run_with_session,
     chunks_fingerprint,
     reset_interrupted_ingests,
 )
-from app.core.splitters import get_splitter
+from chunk_service.processor import ChunkProcessor, _run_chunk_with_session
+from vector_service.processor import VectorProcessor, _run_vector_with_session
+from chunk_service.splitters import get_splitter
 
 
 # ==================== 测试替身 ====================
@@ -128,46 +135,24 @@ class FakeSplitter(TextSplitter):
 
 
 class RecordingIndexer(VectorIndexer):
-    """两段式入库替身：分别记录落行与逐批回填，并可在调用点把会话打断（模拟 flush 现场炸）。"""
+    """向量层替身：只记逐批回填与 purge 清理（切片行的写入已归 chunk 服务的仓储）。"""
 
-    def __init__(
-        self,
-        exc: Exception | None = None,
-        on_call: Callable[[], None] | None = None,
-        *,
-        attach_exc: Exception | None = None,
-        start_id: int = 1,
-        events: list[str] | None = None,
-    ) -> None:
-        self._exc = exc  # persist_chunks 抛：② 落行现场
-        self._attach_exc = attach_exc  # attach_vectors 抛：③ 写向量现场
-        self._on_call = on_call  # 报错前先改会话状态（模拟 flush 现场把会话打断）
-        self._start_id = start_id
+    def __init__(self, exc: Exception | None = None, *, events: list[str] | None = None) -> None:
+        self._exc = exc  # attach_vectors 抛：③ 写向量现场
         self.events: list[str] = events if events is not None else []
-        self.persist_calls: list[tuple] = []
         self.attach_calls: list[tuple] = []
-        self.audits: list[tuple] = []
-
-    async def persist_chunks(
-        self, *, kb_id, document_id, drafts, create_user_id, create_by
-    ) -> list[int]:
-        self.persist_calls.append((kb_id, document_id, len(drafts)))
-        self.audits.append((create_user_id, create_by))
-        self.events.append("persist")
-        if self._on_call:
-            self._on_call()
-        if self._exc:
-            raise self._exc
-        return [self._start_id + i for i in range(len(drafts))]
+        self.delete_calls: list[tuple] = []
 
     async def attach_vectors(self, *, kb_id, document_id, chunk_ids, vectors) -> None:
         self.attach_calls.append((kb_id, document_id, list(chunk_ids), len(vectors)))
         self.events.append("attach")
-        if self._attach_exc:
-            raise self._attach_exc
+        if self._exc:
+            raise self._exc
 
-    async def delete_document(self, *, kb_id, document_id) -> None:  # pragma: no cover - 未被编排直调
-        pass
+    async def delete_vectors(self, *, kb_id, document_id) -> None:
+        # 契约：只有真的重切过的旧向量才该清，续跑绝不能清（那会销毁已付账批次）
+        self.delete_calls.append((kb_id, document_id))
+        self.events.append("delvec")
 
 
 def make_doc(status: str = DocStatus.PENDING) -> KbDocument:
@@ -179,40 +164,65 @@ def make_doc(status: str = DocStatus.PENDING) -> KbDocument:
     )
 
 
-def make_chunk_repo(*, count: int = 3, todo: list[tuple[int, str]] | None = None) -> SimpleNamespace:
-    """续跑判定要读的两条仓储查询：行数统计 + 待向量化清单。"""
-    return SimpleNamespace(
-        count_by_document=AsyncMock(return_value=count),
-        unvectorized=AsyncMock(return_value=todo if todo is not None else [(11, "a"), (13, "c")]),
-    )
+class FakeChunkRepo:
+    """kb_chunks 仓储替身：记 ② 落行的入参与审计归属，续跑判定读的两条查询用 AsyncMock 给返回值。
 
-
-def make_storage(monkeypatch, raw: bytes) -> None:
-    storage = SimpleNamespace(
-        read_stream=lambda key, chunk_size=0: _one_shot(raw),
-        # 假存储无本地形态（与远端后端同语义）：要字节只能走 read_stream
-        local_path=lambda key: _no_local(),
-    )
-    monkeypatch.setattr("app.core.file_store.get_storage", lambda: storage)
-
-
-async def _no_local():
-    return None
-
-
-async def _one_shot(raw: bytes):
-    yield raw
-
-
-def build_processor(
-    doc, monkeypatch, *, raw=b"body", parser=None, splitter=None, embedder=None,
-    indexer=None, chunks=None, events: list[str] | None = None,
-):
-    """编排测试的公共装配：真切分器 + 注入替身，记录每次 commit 时的 status。
-
-    events 传入时同时记录 commit/persist/attach 的发生顺序（检查点顺序的唯一裁判）。
+    chunk_id 由本替身按 start_id 递增给出：编排层拿它去配向量，断言 attach 的 id 序列就靠它。
     """
-    make_storage(monkeypatch, raw)
+
+    def __init__(
+        self,
+        *,
+        count: int = 0,
+        todo: list[tuple[int, str]] | None = None,
+        exc: Exception | None = None,
+        on_call: Callable[[], None] | None = None,
+        events: list[str] | None = None,
+        start_id: int = 100,
+    ) -> None:
+        self._exc = exc  # 落行现场：模拟 1048 一类 SQL 异常
+        self._on_call = on_call  # 报错前先改会话状态（模拟 flush 现场把会话打断）
+        self._start_id = start_id
+        self.events: list[str] = events if events is not None else []
+        self.calls: list[tuple] = []
+        self.audits: list[tuple] = []
+        self.count_by_document = AsyncMock(return_value=count)
+        self.unvectorized = AsyncMock(return_value=todo if todo is not None else [])
+
+    async def replace_from_drafts(
+        self, *, kb_id, document_id, drafts, create_user_id, create_by
+    ) -> list[int]:
+        self.calls.append((kb_id, document_id, len(drafts)))
+        self.audits.append((create_user_id, create_by))
+        self.events.append("rows")
+        if self._on_call:
+            self._on_call()
+        if self._exc:
+            raise self._exc
+        return [self._start_id + i for i in range(len(drafts))]
+
+
+class FakeHandoff:
+    """ChunkProcessor 的下游触发替身：记 (document_id, purge_vectors)，可注入失败。"""
+
+    def __init__(self, *, exc: Exception | None = None, events: list[str] | None = None) -> None:
+        self._exc = exc
+        self.events: list[str] = events if events is not None else []
+        self.calls: list[tuple] = []
+
+    async def __call__(self, document_id: int, purge_vectors: bool) -> None:
+        self.calls.append((document_id, purge_vectors))
+        self.events.append("handoff")
+        if self._exc:
+            raise self._exc
+
+
+def _session_with_seen(doc, events: list[str] | None = None):
+    """公共会话替身：记录每次 commit 当时的 status（检查点是否真落库的唯一裁判）。
+
+    events 传入时同时记录 commit/rows/attach/delvec/handoff 的发生顺序：跨调用点的
+    “谁先提交”光靠 seen 看不出，必须有一个共享的时间线。
+    """
     session = AsyncMock()
     seen: list[str] = []
 
@@ -222,160 +232,217 @@ def build_processor(
             events.append(f"commit:{doc.status}")
 
     session.commit.side_effect = _on_commit
-    if indexer is None:
-        indexer = RecordingIndexer(events=events)
-    p = DocumentProcessor(
+    return session, seen
+
+
+def build_chunk_processor(doc, *, parser=None, splitter=None, chunks=None, handoff=None, events=None):
+    """chunk 服务的编排装配：真切分器 + 注入替身。
+
+    返回 (processor, seen, handoff)：handoff 是下游触发替身，它的 calls 就是“有没有唤醒 vector”。
+    需要验证“没配下游”的降级用例把返回的 processor.on_chunks_ready 置 None 即可。
+    """
+    session, seen = _session_with_seen(doc, events)
+    if handoff is None:
+        handoff = FakeHandoff(events=events)
+    p = ChunkProcessor(
         session,
         parser=parser or FakeParser(),
         splitter=splitter or get_splitter("heading_aware"),
-        embedder=embedder,
-        indexer=indexer,
+        on_chunks_ready=handoff,
     )
     p.docs = SimpleNamespace(get_by_id=AsyncMock(return_value=doc))
-    if chunks is not None:
-        p.chunks = chunks
+    p.chunks = chunks if chunks is not None else FakeChunkRepo(events=events)
+    return p, seen, handoff
+
+
+def build_vector_processor(doc, *, embedder=None, indexer=None, chunks=None, events=None):
+    """vector 服务的编排装配：不解析不切分，只给 embedder 与向量层替身。"""
+    session, seen = _session_with_seen(doc, events)
+    p = VectorProcessor(
+        session, embedder=embedder, indexer=indexer or RecordingIndexer(events=events)
+    )
+    p.docs = SimpleNamespace(get_by_id=AsyncMock(return_value=doc))
+    p.chunks = chunks if chunks is not None else FakeChunkRepo()
     return p, seen
 
 
-# ==================== 编排：状态机 ====================
-def test_happy_path_status_sequence(monkeypatch):
+# ==================== chunk 服务：状态机与交接 ====================
+def test_happy_path_lands_chunked_and_triggers():
     doc = make_doc()
     parser = FakeParser(ParsedDocument(blocks=[ParsedBlock(kind=BlockKind.TEXT, text="hello world")]))
-    emb = FakeEmbedder()
-    idx = RecordingIndexer()
-    p, seen = build_processor(doc, monkeypatch, parser=parser, embedder=emb, indexer=idx)
+    chunks = FakeChunkRepo()
+    p, seen, handoff = build_chunk_processor(doc, parser=parser, chunks=chunks)
 
-    asyncio.run(p.ingest_document(document_id=1))
+    asyncio.run(p.run(document_id=1))
 
     # 编排层递的是“文件在哪”（key）而不是整份字节：内存取法由解析器自己选
     assert parser.sources[0].key == doc.file_path
     assert parser.sources[0].raw is None
     assert parser.sources[0].file_type == doc.file_type
 
-    assert seen == ["parsing", "chunking", "chunking", "embedding", "embedding", "ready"]
-    assert doc.status == DocStatus.READY and doc.chunk_count == 1
+    # 本子服务的职责止于 chunked：既不进 embedding 态，也不碰向量层
+    assert seen == ["parsing", "chunking", "chunked"]
+    assert doc.status == DocStatus.CHUNKED and doc.chunk_count == 1
     assert doc.chunks_fingerprint == chunks_fingerprint(doc.file_hash)  # 与行同批提交
-    assert emb.texts == [["hello world"]]           # 嵌入收到的正是切片正文
-    assert idx.persist_calls == [(9, 1, 1)]
-    assert idx.attach_calls == [(9, 1, [1], 1)]     # 回填的 id 就是 persist_chunks 返回的那批
+    assert chunks.calls == [(9, 1, 1)]
+    # 真的重切过 → 旧 chunk_id 的向量已成孤儿，必须告知对端 purge
+    assert handoff.calls == [(1, True)]
 
 
-def test_checkpoints_order_rows_then_vectors(monkeypatch):
-    """检查点的定义就是顺序：行+指纹先提交，向量每批回填后再提交，两者不能颠倒。"""
+def test_checkpoint_one_commits_rows_before_handoff():
+    """检查点的定义就是顺序：行+行数+指纹+停点先提交，之后才唤醒对端。
+
+    倒过来（先触发后落行）vector 服务读到的就是上一轮切片（甚至空集），白跑一轮。
+    """
     doc = make_doc()
     events: list[str] = []
-    idx = RecordingIndexer(start_id=100, events=events)
-    p, _ = build_processor(
-        doc, monkeypatch,
-        parser=FakeParser(), embedder=FakeEmbedder(batch_size=1), indexer=idx, events=events,
+    chunks = FakeChunkRepo(events=events, start_id=100)
+    handoff = FakeHandoff(events=events)
+    p, _, _ = build_chunk_processor(
+        doc,
+        parser=FakeParser(),
         splitter=FakeSplitter(
             [ChunkDraft(chunk_index=0, content="a"), ChunkDraft(chunk_index=1, content="b")]
         ),
+        chunks=chunks,
+        handoff=handoff,
+        events=events,
     )
 
-    asyncio.run(p.ingest_document(document_id=1))
+    asyncio.run(p.run(document_id=1))
 
     assert events == [
-        "commit:parsing", "commit:chunking",           # 状态先行：崩溃现场看得到跑到哪
-        "persist", "commit:chunking",                    # 检查点一：行与指纹一起落库
-        "commit:embedding", "attach", "commit:embedding",  # 检查点二逐批
-        "attach", "commit:embedding", "commit:ready",
+        "commit:parsing", "commit:chunking",  # 状态先行：崩溃现场看得到跑到哪
+        "rows",                                # ② 落行（只 flush，提交权在编排层）
+        "commit:chunked",                      # 检查点一：四样同一事务
+        "handoff",                             # 成果已落库，现在才允许对端动手
     ]
-    assert idx.attach_calls == [(9, 1, [100], 1), (9, 1, [101], 1)]
 
 
-def test_no_embedder_skips_embedding_stage(monkeypatch):
+def test_no_downstream_finishes_ready_instead_of_stuck():
+    """没配 vector 服务（单服务开发链路）：就地收尾，绝不能把文档留在 chunked 没人推。"""
     doc = make_doc()
     parser = FakeParser(ParsedDocument(blocks=[ParsedBlock(kind=BlockKind.TEXT, text="x")]))
-    idx = RecordingIndexer()
-    p, seen = build_processor(doc, monkeypatch, parser=parser, embedder=None, indexer=idx)
+    chunks = FakeChunkRepo()
+    p, seen, handoff = build_chunk_processor(doc, parser=parser, chunks=chunks)
+    p.on_chunks_ready = None
 
-    asyncio.run(p.ingest_document(document_id=1))
+    asyncio.run(p.run(document_id=1))
 
-    assert seen == ["parsing", "chunking", "chunking", "ready"]  # 向量层未启用：不进 embedding 态
-    assert idx.persist_calls == [(9, 1, 1)]                        # ② 照常落行
-    assert idx.attach_calls == []                                   # 没向量可回填，vector_id 留 NULL
+    assert seen == ["parsing", "chunking", "chunked", "ready"]  # 降级只降级向量，链路要能走完
+    assert chunks.calls == [(9, 1, 1)]  # ② 照常落行（vector_id 留 NULL，日后重摄只补向量）
+    assert handoff.calls == []
 
 
-def test_parser_error_marks_failed(monkeypatch):
+def test_parser_error_marks_failed():
     doc = make_doc()
-    idx = RecordingIndexer()
-    p, seen = build_processor(
-        doc, monkeypatch, parser=FakeParser(exc=ValueError("PDF 已加密（需要密码），暂不支持解析")),
-        embedder=FakeEmbedder(), indexer=idx,
+    chunks = FakeChunkRepo()
+    p, seen, handoff = build_chunk_processor(
+        doc, parser=FakeParser(exc=ValueError("PDF 已加密（需要密码），暂不支持解析")), chunks=chunks,
     )
 
-    asyncio.run(p.ingest_document(document_id=1))
+    asyncio.run(p.run(document_id=1))
 
     assert seen == ["parsing", "failed"]
     assert doc.status == DocStatus.FAILED
     assert "加密" in (doc.error_message or "")
-    assert idx.persist_calls == []
+    assert chunks.calls == [] and handoff.calls == []  # 无成果可交接，也不去唤醒对端
 
 
-def test_embedder_error_marks_failed(monkeypatch):
+def test_handoff_failure_marks_failed_without_losing_work():
+    """切片已成、对端没醒：失败要给用户看得见的原因，但 ② 的成果不回收。
+
+    这一跳是“至多重发、不保证送达”：留在 chunked 靠扫尾循环推需要队列/心跳，
+    当前量级不值；停在 failed 让用户点一次重摄，指纹一致时只补向量。关关键：
+    failed 必须是稳定态而不是在途态，否则 prepare_ingest 恒 409，重摄的路被焊死。
+    """
     doc = make_doc()
-    parser = FakeParser(ParsedDocument(blocks=[ParsedBlock(kind=BlockKind.TEXT, text="x")]))
-    idx = RecordingIndexer()
-    p, seen = build_processor(
-        doc, monkeypatch, parser=parser,
-        embedder=FakeEmbedder(exc=EmbeddingError("嵌入调用失败: 429")), indexer=idx,
+    chunks = FakeChunkRepo()
+    p, seen, _ = build_chunk_processor(
+        doc,
+        parser=FakeParser(ParsedDocument(blocks=[ParsedBlock(kind=BlockKind.TEXT, text="x")])),
+        chunks=chunks,
+        handoff=FakeHandoff(exc=RuntimeError("对端服务地址未配置")),
     )
 
-    asyncio.run(p.ingest_document(document_id=1))
+    asyncio.run(p.run(document_id=1))
 
-    assert seen == ["parsing", "chunking", "chunking", "embedding", "failed"]
+    assert seen == ["parsing", "chunking", "chunked", "failed"]
     assert doc.status == DocStatus.FAILED
-    # ② 的成果不随 ③ 失败而作废：行与指纹已提交，下轮只重嵌
-    assert idx.persist_calls == [(9, 1, 1)]
+    assert "向量化未能启动" in (doc.error_message or "")
+    assert "只会补向量" in (doc.error_message or "")  # 得告诉用户重摄不会重付解析切分的钱
+    assert chunks.calls == [(9, 1, 1)]
     assert doc.chunks_fingerprint == chunks_fingerprint(doc.file_hash)
 
 
-def test_in_flight_doc_skipped(monkeypatch):
+def test_in_flight_doc_skipped():
     doc = make_doc(status=DocStatus.PARSING)
     parser = FakeParser()
-    p, seen = build_processor(doc, monkeypatch, parser=parser)
+    p, seen, handoff = build_chunk_processor(doc, parser=parser)
 
-    asyncio.run(p.ingest_document(document_id=1))
+    asyncio.run(p.run(document_id=1))
 
-    assert seen == [] and parser.calls == 0
+    assert seen == [] and parser.calls == 0 and handoff.calls == []
     assert doc.status == DocStatus.PARSING  # 原样不动，另一作业在跑
 
 
-def test_missing_doc_noop(monkeypatch):
-    p, seen = build_processor(make_doc(), monkeypatch)
+def test_chunked_is_not_in_flight():
+    """chunked 不在任一组在途集：它是跨服务交接的稳定停点。
+
+    停在 chunked 而唤醒丢了（没写 failed）的文档，必须能走复用分支重摄；若把
+    chunked 归到 CHUNK_IN_FLIGHT，上面的 skip 就会把用户重摄的路焊死（永返 409）。
+    """
+    assert DocStatus.CHUNKED not in IN_FLIGHT_STATUSES
+    assert DocStatus.CHUNKED not in CHUNK_IN_FLIGHT
+
+    doc = make_doc(status=DocStatus.CHUNKED)
+    doc.chunks_fingerprint = chunks_fingerprint(doc.file_hash)
+    parser = FakeParser()
+    chunks = FakeChunkRepo(count=2)
+    p, _, handoff = build_chunk_processor(doc, parser=parser, chunks=chunks)
+
+    asyncio.run(p.run(document_id=1))
+
+    assert parser.calls == 0                       # 已切好的不重做
+    assert handoff.calls == [(1, False)]           # 没重切 → 绝不能让对端清旧向量
+
+
+def test_missing_doc_noop():
+    p, seen, handoff = build_chunk_processor(make_doc())
     p.docs = SimpleNamespace(get_by_id=AsyncMock(return_value=None))
 
-    asyncio.run(p.ingest_document(document_id=404))
+    asyncio.run(p.run(document_id=404))
 
-    assert seen == []
+    assert seen == [] and handoff.calls == []
 
 
-def test_empty_document_still_clears_old_chunks(monkeypatch):
-    doc = make_doc(status=DocStatus.READY)  # 重做场景：上次遗留的行要被 persist_chunks 先清后写兜住
-    idx = RecordingIndexer()
-    p, seen = build_processor(
-        doc, monkeypatch, parser=FakeParser(ParsedDocument(blocks=[])),
-        embedder=FakeEmbedder(), indexer=idx,
+def test_empty_document_still_clears_old_rows():
+    doc = make_doc(status=DocStatus.READY)  # 重做场景：上次遗留的行要靠“先清后写”兜住
+    chunks = FakeChunkRepo()
+    p, seen, _ = build_chunk_processor(
+        doc, parser=FakeParser(ParsedDocument(blocks=[])), chunks=chunks,
     )
 
-    asyncio.run(p.ingest_document(document_id=1))
+    asyncio.run(p.run(document_id=1))
 
-    assert seen == ["parsing", "chunking", "chunking", "ready"]
+    assert seen == ["parsing", "chunking", "chunked"]
     assert doc.chunk_count == 0
-    assert idx.persist_calls == [(9, 1, 0)]  # 空切片也要走：清旧就在它里面
+    assert chunks.calls == [(9, 1, 0)]  # 空切片也要走：清旧就在它里面
 
 
-def test_chunk_audit_inherited_from_document(monkeypatch):
-    """切片的创建人继承文档上传者，不另起上下文（编排层手上有 doc，不必去猜“当前用户”）。"""
+def test_chunk_audit_inherited_from_document():
+    """切片的创建人继承文档上传者，不另起上下文（编排层手上有 doc，不必去猜“当前用户”）。
+
+    不只是“审计好看”：kb_chunks 这两列 NOT NULL 且无默认，漏传是整批 INSERT 撞 1048。
+    """
     doc = make_doc()
     parser = FakeParser(ParsedDocument(blocks=[ParsedBlock(kind=BlockKind.TEXT, text="x")]))
-    idx = RecordingIndexer()
-    p, _ = build_processor(doc, monkeypatch, parser=parser, embedder=FakeEmbedder(), indexer=idx)
+    chunks = FakeChunkRepo()
+    p, _, _ = build_chunk_processor(doc, parser=parser, chunks=chunks)
 
-    asyncio.run(p.ingest_document(document_id=1))
+    asyncio.run(p.run(document_id=1))
 
-    assert idx.audits == [(doc.create_user_id, doc.create_by)]
+    assert chunks.audits == [(doc.create_user_id, doc.create_by)]
 
 
 class PoisonedSession:
@@ -407,7 +474,7 @@ class PoisonedSession:
         self._status, self._error = self.doc.status, self.doc.error_message
 
 
-def test_ingest_db_failure_still_lands_failed(monkeypatch):
+def test_ingest_db_failure_still_lands_failed():
     """线上事故复现：② 落行撞 1048 打断会话后，failed 与原因仍要写下去。
 
     旧写法（先 commit 失败再 rollback）在此处会双双丢失：文档停在在途态，
@@ -417,25 +484,26 @@ def test_ingest_db_failure_still_lands_failed(monkeypatch):
     doc = make_doc()
     parser = FakeParser(ParsedDocument(blocks=[ParsedBlock(kind=BlockKind.TEXT, text="x")]))
     session = PoisonedSession(doc)
-    idx = RecordingIndexer(
+    chunks = FakeChunkRepo(
         exc=IntegrityError(
             "INSERT INTO kb_chunks ...", None,
             Exception("(1048, \"Column 'create_user_id' cannot be null\")"),
         ),
         on_call=lambda: setattr(session, "poisoned", True),
     )
-    p, _ = build_processor(doc, monkeypatch, parser=parser, embedder=FakeEmbedder(), indexer=idx)
+    p, _, handoff = build_chunk_processor(doc, parser=parser, chunks=chunks)
     p._session = session
 
-    asyncio.run(p.ingest_document(document_id=1))
+    asyncio.run(p.run(document_id=1))
 
-    # parsing/chunking 两次已成失败 → ② 抛错时会话已坏 → 先回滚清坏态 → 再把 failed 提交成功
+    # parsing/chunking 两次已成 → ② 抛错时会话已坏 → 先回滚清坏态 → 再把 failed 提交成功
     assert session.ops == ["commit", "commit", "rollback", "commit"]
     assert doc.status == DocStatus.FAILED
     assert "1048" in (doc.error_message or "")
+    assert handoff.calls == []  # 行没落库就不许唤醒对端
 
 
-def test_checkpoint_commit_on_poisoned_session_still_lands_failed(monkeypatch):
+def test_checkpoint_commit_on_poisoned_session_still_lands_failed():
     """检查点一自己撞上已坏会话（如连接中途断）：commit 必抛，同样得落在 failed 上。
 
     多一个带写库的 commit 就多一个报错口；这里验证它不会把异常漏到流水线外。
@@ -444,60 +512,41 @@ def test_checkpoint_commit_on_poisoned_session_still_lands_failed(monkeypatch):
     parser = FakeParser(ParsedDocument(blocks=[ParsedBlock(kind=BlockKind.TEXT, text="x")]))
     session = PoisonedSession(doc)
     # 落行本身不抛，只把会话打成 pending-rollback（真 ORM 里 flush 后的 commit 正是这么炸）
-    idx = RecordingIndexer(on_call=lambda: setattr(session, "poisoned", True))
-    p, _ = build_processor(doc, monkeypatch, parser=parser, embedder=FakeEmbedder(), indexer=idx)
+    chunks = FakeChunkRepo(on_call=lambda: setattr(session, "poisoned", True))
+    p, _, handoff = build_chunk_processor(doc, parser=parser, chunks=chunks)
     p._session = session
 
-    asyncio.run(p.ingest_document(document_id=1))
+    asyncio.run(p.run(document_id=1))
 
     assert session.ops == ["commit", "commit", "commit-raise", "rollback", "commit"]
     assert doc.status == DocStatus.FAILED
     assert "rolled back" in (doc.error_message or "")  # 原因透出的是真正报错，不是默默卡在 chunking
+    assert handoff.calls == []  # 指纹没落库就唤醒对端 = 让它去嵌上一轮的旧行
 
 
-# ==================== 编排：断点续跑 ====================
+# ==================== chunk 服务：切片复用与指纹 ====================
 def test_fingerprint_format():
     assert chunks_fingerprint("abc") == f"v{INGEST_PIPELINE_VERSION}:abc"
 
 
-def test_resume_skips_parse_and_split(monkeypatch):
-    """指纹一致 → 只补未向量化行：解析与切分的成果已经在库里。"""
+def test_reuse_skips_parse_and_split():
+    """指纹一致 → 本轮不解析不切分，只把“补向量”的活交给对端（purge=False）。"""
     doc = make_doc(status=DocStatus.FAILED)
     doc.chunks_fingerprint = chunks_fingerprint(doc.file_hash)
     parser = FakeParser()
-    emb = FakeEmbedder()
-    idx = RecordingIndexer()
-    chunks = make_chunk_repo(count=5, todo=[(11, "a"), (13, "c")])
-    p, seen = build_processor(
-        doc, monkeypatch, parser=parser, embedder=emb, indexer=idx, chunks=chunks,
-    )
+    chunks = FakeChunkRepo(count=5)
+    p, seen, handoff = build_chunk_processor(doc, parser=parser, chunks=chunks)
 
-    asyncio.run(p.ingest_document(document_id=1))
+    asyncio.run(p.run(document_id=1))
 
-    assert parser.calls == 0 and idx.persist_calls == []
-    assert emb.texts == [["a", "c"]]                    # 只嵌缺向量的那两片
-    assert idx.attach_calls == [(9, 1, [11, 13], 2)]
-    assert seen == ["embedding", "embedding", "ready"]  # 没有 parsing/chunking：根本不跑
-    assert doc.chunk_count == 5                          # 从现存行数取回（prepare_ingest 把它复位过）
-    assert doc.status == DocStatus.READY
+    assert parser.calls == 0 and chunks.calls == []
+    assert handoff.calls == [(1, False)]  # 没重切 → 旧向量仍有效，绝不能让对端清
+    assert seen == []                      # 复用分支在本服务一次提交都不做
+    assert doc.chunk_count == 5            # 从现存行数取回（prepare_ingest 把它复位过）
+    assert doc.status == DocStatus.FAILED  # 推到 ready 是 vector 服务的事
 
 
-def test_resume_nothing_left_to_vectorize(monkeypatch):
-    """全部行都已有 vector_id：不嵌不写直接 ready（白跑一次 embedding 计费是最大的浪费）。"""
-    doc = make_doc(status=DocStatus.FAILED)
-    doc.chunks_fingerprint = chunks_fingerprint(doc.file_hash)
-    emb, idx = FakeEmbedder(), RecordingIndexer()
-    p, seen = build_processor(
-        doc, monkeypatch, embedder=emb, indexer=idx, chunks=make_chunk_repo(count=2, todo=[]),
-    )
-
-    asyncio.run(p.ingest_document(document_id=1))
-
-    assert seen == ["ready"] and emb.texts == [] and idx.attach_calls == []
-    assert doc.chunk_count == 2
-
-
-def test_resume_abandoned_when_rows_vanished(monkeypatch):
+def test_reuse_abandoned_when_rows_vanished():
     """僵尸指纹（行被外力清光而指纹还在）不得 ready 成 0 行：转全量重建。
 
     只拦得住"整批全无"，部分行被清仍需对账脚本——指纹不带行数是刻意取舍。
@@ -505,100 +554,237 @@ def test_resume_abandoned_when_rows_vanished(monkeypatch):
     doc = make_doc(status=DocStatus.FAILED)
     doc.chunks_fingerprint = chunks_fingerprint(doc.file_hash)
     parser = FakeParser(ParsedDocument(blocks=[ParsedBlock(kind=BlockKind.TEXT, text="x")]))
-    chunks = make_chunk_repo(count=0, todo=[])
-    idx = RecordingIndexer()
-    p, _ = build_processor(
-        doc, monkeypatch, parser=parser, embedder=FakeEmbedder(), indexer=idx, chunks=chunks,
-    )
+    chunks = FakeChunkRepo(count=0)
+    p, _, handoff = build_chunk_processor(doc, parser=parser, chunks=chunks)
 
-    asyncio.run(p.ingest_document(document_id=1))
+    asyncio.run(p.run(document_id=1))
 
-    assert parser.calls == 1 and idx.persist_calls == [(9, 1, 1)]
-    assert chunks.unvectorized.await_count == 0  # 既然不续跑，待补清单就不该去查
+    assert parser.calls == 1 and chunks.calls == [(9, 1, 1)]
+    assert chunks.unvectorized.await_count == 0  # 待向量化清单归 vector 服务查，本服务不该碰
+    assert handoff.calls == [(1, True)]          # 真的重切过
 
 
-def test_resume_keeps_empty_document_as_is(monkeypatch):
+def test_reuse_keeps_empty_document_as_is():
     """空文件本来就该 0 行：不触发上面的护栏，否则每轮都要重解一遍空文件。"""
     doc = make_doc(status=DocStatus.FAILED)
     doc.file_size = 0
     doc.chunks_fingerprint = chunks_fingerprint(doc.file_hash)
     parser = FakeParser()
-    idx = RecordingIndexer()
-    p, seen = build_processor(
-        doc, monkeypatch, parser=parser, embedder=FakeEmbedder(), indexer=idx,
-        chunks=make_chunk_repo(count=0, todo=[]),
-    )
+    chunks = FakeChunkRepo(count=0)
+    p, seen, handoff = build_chunk_processor(doc, parser=parser, chunks=chunks)
 
-    asyncio.run(p.ingest_document(document_id=1))
+    asyncio.run(p.run(document_id=1))
 
-    assert parser.calls == 0 and idx.persist_calls == [] and seen == ["ready"]
+    assert parser.calls == 0 and chunks.calls == [] and seen == []
+    assert handoff.calls == [(1, False)]
 
 
 @pytest.mark.parametrize(
     "stale",
     [f"v{INGEST_PIPELINE_VERSION - 1}:h", f"v{INGEST_PIPELINE_VERSION}:other-hash"],
 )
-def test_stale_fingerprint_forces_full_rebuild(monkeypatch, stale):
-    """版本 bump 或换了文件：旧行不可信，整篇重做（连待补清单都不必去查）。"""
+def test_stale_fingerprint_forces_full_rebuild(stale):
+    """版本 bump 或换了文件：旧行不可信，整篇重做（连现存行数都不必去查）。"""
     doc = make_doc()
     doc.chunks_fingerprint = stale
     parser = FakeParser(ParsedDocument(blocks=[ParsedBlock(kind=BlockKind.TEXT, text="x")]))
-    chunks = make_chunk_repo()
-    idx = RecordingIndexer()
-    p, _ = build_processor(
-        doc, monkeypatch, parser=parser, embedder=FakeEmbedder(), indexer=idx, chunks=chunks,
-    )
+    chunks = FakeChunkRepo(count=9)
+    p, _, handoff = build_chunk_processor(doc, parser=parser, chunks=chunks)
 
-    asyncio.run(p.ingest_document(document_id=1))
+    asyncio.run(p.run(document_id=1))
 
-    assert parser.calls == 1 and idx.persist_calls == [(9, 1, 1)]
+    assert parser.calls == 1 and chunks.calls == [(9, 1, 1)]
     assert chunks.count_by_document.await_count == 0
     assert doc.chunks_fingerprint == chunks_fingerprint(doc.file_hash)  # 新指纹覆盖旧账
+    assert handoff.calls == [(1, True)]  # 重切后 chunk_id 全变，旧向量成孤儿
 
 
-def test_later_batch_failure_keeps_earlier_checkpoint(monkeypatch):
-    """第 2 批炸：第 1 批的向量与 vector_id 已经提交，不跟着陪葬（旧行为是整篇清掉）。"""
-    doc = make_doc()
-    idx = RecordingIndexer(start_id=100)
-    p, seen = build_processor(
-        doc, monkeypatch,
-        embedder=FakeEmbedder(batch_size=1, exc=EmbeddingError("嵌入调用失败: 500"), fail_at=1),
-        indexer=idx,
-        splitter=FakeSplitter(
-            [ChunkDraft(chunk_index=0, content="a"), ChunkDraft(chunk_index=1, content="b")]
-        ),
+# ==================== vector 服务：逐批嵌入与检查点 ====================
+def _ready_doc(status: str = DocStatus.CHUNKED) -> KbDocument:
+    """切片已就绪（指纹对得上）的文档：vector 侧用例的统一起点。"""
+    doc = make_doc(status=status)
+    doc.chunks_fingerprint = chunks_fingerprint(doc.file_hash)
+    doc.chunk_count = 2
+    return doc
+
+
+def test_vector_happy_path_only_missing_rows():
+    doc = _ready_doc()
+    emb = FakeEmbedder(batch_size=1)
+    idx = RecordingIndexer()
+    chunks = FakeChunkRepo(todo=[(11, "a"), (13, "c")])
+    p, seen = build_vector_processor(doc, embedder=emb, indexer=idx, chunks=chunks)
+
+    asyncio.run(p.run(document_id=1))
+
+    assert emb.texts == [["a"], ["c"]]                # 只嵌缺向量的那两片
+    assert idx.attach_calls == [(9, 1, [11], 1), (9, 1, [13], 1)]
+    assert idx.delete_calls == []                     # 续跑绝不能清旧向量
+    assert seen == ["embedding", "embedding", "embedding", "ready"]
+    assert doc.status == DocStatus.READY
+    # 行数不是本服务的判据（指纹才是），也不碰解析切分的任何适配器
+    assert chunks.count_by_document.await_count == 0
+
+
+def test_vector_checkpoints_commit_per_batch():
+    """检查点二是批级的：每批 attach 之后立即提交，崩溃只丢在飞的那一批。"""
+    doc = _ready_doc()
+    events: list[str] = []
+    idx = RecordingIndexer(events=events)
+    p, _ = build_vector_processor(
+        doc, embedder=FakeEmbedder(batch_size=1), indexer=idx,
+        chunks=FakeChunkRepo(todo=[(11, "a"), (13, "c")]), events=events,
     )
 
-    asyncio.run(p.ingest_document(document_id=1))
+    asyncio.run(p.run(document_id=1))
 
-    assert idx.attach_calls == [(9, 1, [100], 1)]
-    assert seen == ["parsing", "chunking", "chunking", "embedding", "embedding", "failed"]
+    assert events == [
+        "commit:embedding",                          # 状态先行：崩溃现场看得到卡在嵌
+        "attach", "commit:embedding",                # 第一批：向量与 vector_id 同时成立
+        "attach", "commit:embedding",                # 第二批同样一个检查点
+        "commit:ready",
+    ]
+
+
+def test_vector_purge_deletes_orphans_first():
+    """上游真的重切过 → 先把旧 chunk_id 的孤儿向量清掉，再逐批嵌新的。"""
+    doc = _ready_doc(status=DocStatus.FAILED)
+    events: list[str] = []
+    idx = RecordingIndexer(events=events)
+    p, _ = build_vector_processor(
+        doc, embedder=FakeEmbedder(), indexer=idx,
+        chunks=FakeChunkRepo(todo=[(11, "a")]), events=events,
+    )
+
+    asyncio.run(p.run(document_id=1, purge_vectors=True))
+
+    assert events[:2] == ["delvec", "commit:embedding"]
+    assert idx.delete_calls == [(9, 1)]
+
+
+def test_vector_refuses_when_chunks_not_ready():
+    """指纹对不上就来嵌：切片根本不属于当前这版流水线，报错而不是白烧 embedding 配额。"""
+    doc = make_doc()
+    doc.chunks_fingerprint = f"v{INGEST_PIPELINE_VERSION - 1}:h"
+    emb, idx = FakeEmbedder(), RecordingIndexer()
+    p, seen = build_vector_processor(doc, embedder=emb, indexer=idx)
+
+    asyncio.run(p.run(document_id=1))
+
+    assert seen == ["failed"] and doc.status == DocStatus.FAILED
+    assert "没有可复用的切片" in (doc.error_message or "")
+    assert emb.texts == [] and idx.attach_calls == [] and idx.delete_calls == []
+
+
+def test_vector_in_flight_skipped():
+    """跳服务没有锁，靠状态准入防双跑：已有作业在嵌就静默让路。"""
+    doc = _ready_doc(status=DocStatus.EMBEDDING)
+    emb = FakeEmbedder()
+    chunks = FakeChunkRepo(todo=[(11, "a")])
+    p, seen = build_vector_processor(doc, embedder=emb, chunks=chunks)
+
+    asyncio.run(p.run(document_id=1))
+
+    assert seen == [] and emb.texts == [] and chunks.unvectorized.await_count == 0
+    assert doc.status == DocStatus.EMBEDDING  # 原样交给在跑的那个作业
+
+
+def test_vector_no_embedder_finishes_ready():
+    """向量层未启用（MILVUS_URI 空）：不嵌不写，直接收尾 ready，行留 vector_id NULL。"""
+    doc = _ready_doc()
+    idx = RecordingIndexer()
+    p, seen = build_vector_processor(
+        doc, embedder=None, indexer=idx, chunks=FakeChunkRepo(todo=[(11, "a")]),
+    )
+
+    asyncio.run(p.run(document_id=1))
+
+    assert seen == ["ready"] and idx.attach_calls == []
+    assert doc.status == DocStatus.READY  # 日后配上 Milvus 重摄，走复用分支只补向量
+
+
+def test_vector_nothing_left_to_embed():
+    """全部行都已有 vector_id：不嵌不写直接 ready（白跑一次 embedding 计费是最大的浪费）。"""
+    doc = _ready_doc()
+    emb, idx = FakeEmbedder(), RecordingIndexer()
+    p, seen = build_vector_processor(
+        doc, embedder=emb, indexer=idx, chunks=FakeChunkRepo(todo=[]),
+    )
+
+    asyncio.run(p.run(document_id=1))
+
+    assert seen == ["ready"] and emb.texts == [] and idx.attach_calls == []
+
+
+def test_later_batch_failure_keeps_earlier_checkpoint():
+    """第 2 批炸：第 1 批的向量与 vector_id 已经提交，不跟着陪葬（旧行为是整篇清掉）。"""
+    doc = _ready_doc()
+    idx = RecordingIndexer()
+    p, seen = build_vector_processor(
+        doc,
+        embedder=FakeEmbedder(batch_size=1, exc=EmbeddingError("嵌入调用失败: 500"), fail_at=1),
+        indexer=idx,
+        chunks=FakeChunkRepo(todo=[(11, "a"), (13, "c")]),
+    )
+
+    asyncio.run(p.run(document_id=1))
+
+    assert idx.attach_calls == [(9, 1, [11], 1)]
+    assert idx.delete_calls == []  # 失败不反向清整篇：那一批之外的是已付账的成果
+    assert seen == ["embedding", "embedding", "failed"]
     assert doc.status == DocStatus.FAILED
 
 
-# ==================== 启动期复位 ====================
-def test_startup_reset_marks_in_flight_failed():
-    from app.services.document_processor import IN_FLIGHT_STATUSES
+def test_vector_missing_doc_noop():
+    p, seen = build_vector_processor(make_doc())
+    p.docs = SimpleNamespace(get_by_id=AsyncMock(return_value=None))
 
+    asyncio.run(p.run(document_id=404))
+
+    assert seen == []
+
+
+# ==================== 启动期复位：只扫自己那段的尸体 ====================
+def test_startup_reset_chunk_group_only():
     session = AsyncMock()
     session.execute.return_value = SimpleNamespace(rowcount=2)
 
-    out = asyncio.run(reset_interrupted_ingests(session))
+    out = asyncio.run(
+        reset_interrupted_ingests(session, CHUNK_IN_FLIGHT, reason=CHUNK_INTERRUPTED_MSG)
+    )
 
     assert out == 2
     stmt = session.execute.await_args.args[0]
     params = stmt.compile().params
     assert "UPDATE kb_documents" in str(stmt) and "del_flag" in str(stmt)
     assert params["status"] == DocStatus.FAILED
-    assert set(params["status_1"]) == set(IN_FLIGHT_STATUSES)
+    # 只含 parsing/chunking：拿全集去复位就是把 vector 服务正在嵌的文档打成 failed
+    assert set(params["status_1"]) == set(CHUNK_IN_FLIGHT)
+    assert params["error_message"] == CHUNK_INTERRUPTED_MSG
     session.commit.assert_awaited()  # 复位得真落库，否则下个进程看到的还是同一堆僵尸
+
+
+def test_startup_reset_vector_group_only():
+    session = AsyncMock()
+    session.execute.return_value = SimpleNamespace(rowcount=1)
+
+    out = asyncio.run(
+        reset_interrupted_ingests(session, VECTOR_IN_FLIGHT, reason=VECTOR_INTERRUPTED_MSG)
+    )
+
+    assert out == 1
+    params = session.execute.await_args.args[0].compile().params
+    assert set(params["status_1"]) == {DocStatus.EMBEDDING}
+    # 原因按归属分开写：断在向量 = 切片已在库，重摄只补向量（不会重付解析切分）
+    assert "只补向量" in params["error_message"]
 
 
 def test_startup_reset_tolerates_missing_rowcount():
     """驱动不给 rowcount（None）也不能在启动路径上抛 TypeError。"""
     session = AsyncMock()
     session.execute.return_value = SimpleNamespace(rowcount=None)
-    assert asyncio.run(reset_interrupted_ingests(session)) == 0
+    out = asyncio.run(reset_interrupted_ingests(session, IN_FLIGHT_STATUSES, reason="x"))
+    assert out == 0
 
 
 # ==================== 续跑查询的语句形状 ====================
@@ -625,38 +811,137 @@ def test_count_by_document_excludes_deleted():
     assert "count" in sql.lower() and "del_flag" in sql
 
 
-# ==================== 装配入口：_run_with_session ====================
-def _patch_repos(monkeypatch, doc, kb):
-    docs = AsyncMock()
-    docs.get_by_id = AsyncMock(return_value=doc)
-    kbs = AsyncMock()
-    kbs.get_by_id = AsyncMock(return_value=kb)
-    import app.repositories.kb_repo as kb_repo
+# ==================== 作业入口装配：两个服务各装自己那一半 ====================
+def _patch_repos(monkeypatch, doc, kb, *, chunks=None):
+    """装配测试的仓储替身：_PipelineBase 是在构造时才 import 这些类，故 patch 模块属性有效。"""
+    docs = SimpleNamespace(get_by_id=AsyncMock(return_value=doc))
+    kbs = SimpleNamespace(get_by_id=AsyncMock(return_value=kb))
+    import common.repositories.kb_repo as kb_repo
 
     monkeypatch.setattr(kb_repo, "KbDocumentRepository", Mock(return_value=docs))
     monkeypatch.setattr(kb_repo, "KnowledgeBaseRepository", Mock(return_value=kbs))
+    monkeypatch.setattr(kb_repo, "KbChunkRepository", Mock(return_value=chunks or FakeChunkRepo()))
     return docs, kbs
 
 
-def test_assembly_failure_lands_on_doc(monkeypatch):
+def test_chunk_assembly_failure_lands_on_doc(monkeypatch):
     """旧格式（.ppt）在装配期就被挡下：不跑流水线，直接 failed + 转换指引透出。"""
     doc = make_doc()
     doc.file_type = "ppt"
     session = AsyncMock()
     _patch_repos(monkeypatch, doc, SimpleNamespace(embedding_model="m", embedding_dim=4))
 
-    asyncio.run(_run_with_session(session, 1))
+    asyncio.run(_run_chunk_with_session(session, 1))
 
     assert doc.status == DocStatus.FAILED
     assert "另存为 .pptx" in (doc.error_message or "")
     session.commit.assert_awaited()
 
 
-def test_missing_doc_skipped(monkeypatch):
+def test_chunk_missing_doc_skipped(monkeypatch):
     session = AsyncMock()
     _patch_repos(monkeypatch, None, None)
-    asyncio.run(_run_with_session(session, 404))
+    asyncio.run(_run_chunk_with_session(session, 404))
     session.commit.assert_not_awaited()
+
+
+def test_chunk_assembly_wires_adapters_without_vector_layer(monkeypatch):
+    """装配真把解析/切分适配器与下游触发接上了，而且**没有**向量层参数。
+
+    这条盯的是依赖边界：chunk 侧一旦递进 embedder/indexer，镜像就瘦不下去（拆分的一半收益没了）。
+    """
+    doc = make_doc()
+    session = AsyncMock()
+    _patch_repos(monkeypatch, doc, None)
+    handoff = FakeHandoff()
+    monkeypatch.setattr("common.core.ingest_client.vector_trigger", lambda: handoff)
+    proc = SimpleNamespace(run=AsyncMock())
+    cls = Mock(return_value=proc)
+    monkeypatch.setattr(chunk_pipeline, "ChunkProcessor", cls)
+
+    asyncio.run(_run_chunk_with_session(session, 1))
+
+    kwargs = cls.call_args.kwargs
+    assert isinstance(kwargs["parser"], DocumentParser)
+    assert isinstance(kwargs["splitter"], TextSplitter)
+    assert kwargs["on_chunks_ready"] is handoff  # 没接上下文的装配等于默默只落行
+    assert "embedder" not in kwargs and "indexer" not in kwargs
+    proc.run.assert_awaited_once_with(document_id=1)
+
+
+def _patch_vector_env(monkeypatch, *, enabled=True, endpoint=None):
+    """向量装配的两个外部依赖：MILVUS 开关 + 嵌入口（端点整包从 DB 密文解出）。"""
+    import common.services.embedding_config_service as ecs
+
+    monkeypatch.setattr(vector_store, "is_enabled", lambda: enabled)
+    svc = Mock(
+        return_value=SimpleNamespace(get_active_endpoint=AsyncMock(return_value=endpoint))
+    )
+    monkeypatch.setattr(ecs, "EmbeddingConfigService", svc)
+
+
+def test_vector_assembly_requires_active_endpoint(monkeypatch):
+    """向量层启用但没有可用嵌入端点：装配失败得落在文档上，而不是只留一行日志。"""
+    doc = make_doc(status=DocStatus.CHUNKED)
+    doc.chunks_fingerprint = chunks_fingerprint(doc.file_hash)
+    session = AsyncMock()
+    _patch_repos(monkeypatch, doc, SimpleNamespace(embedding_model="m", embedding_dim=4))
+    _patch_vector_env(monkeypatch, enabled=True, endpoint=None)
+
+    asyncio.run(_run_vector_with_session(session, 1, False))
+
+    assert doc.status == DocStatus.FAILED
+    assert "未配置嵌入端点" in (doc.error_message or "")
+
+
+def test_vector_assembly_blocks_dim_mismatch(monkeypatch):
+    """建库后换错端点（维度不同）在装配期就拦下，而不是首批向量校验才炸。"""
+    doc = make_doc(status=DocStatus.CHUNKED)
+    doc.chunks_fingerprint = chunks_fingerprint(doc.file_hash)
+    session = AsyncMock()
+    _patch_repos(monkeypatch, doc, SimpleNamespace(embedding_model="m", embedding_dim=4))
+    _patch_vector_env(
+        monkeypatch, enabled=True,
+        endpoint={"model": "m", "base_url": "https://x/v1", "api_key": "k", "dim": 8},
+    )
+    emb = Mock()
+    monkeypatch.setattr(vector_pipeline, "build_embedder", Mock(return_value=emb))
+
+    asyncio.run(_run_vector_with_session(session, 1, False))
+
+    assert doc.status == DocStatus.FAILED
+    assert "维度" in (doc.error_message or "")
+    vector_pipeline.build_embedder.assert_not_called()  # 拦在构造之前，不能先建好再报错
+
+
+def test_vector_assembly_uses_kb_dim_and_passes_purge(monkeypatch):
+    """装配成功 paths：embedder 按端点建、indexer 维度取库上固化的 embedding_dim、purge 透传。"""
+    doc = make_doc(status=DocStatus.CHUNKED)
+    doc.chunks_fingerprint = chunks_fingerprint(doc.file_hash)
+    session = AsyncMock()
+    chunks = FakeChunkRepo(todo=[(11, "a")])
+    _patch_repos(
+        monkeypatch, doc, SimpleNamespace(embedding_model="m", embedding_dim=4), chunks=chunks
+    )
+    _patch_vector_env(
+        monkeypatch, enabled=True,
+        endpoint={"model": "m", "base_url": "https://x/v1", "api_key": "k", "dim": 4},
+    )
+    emb = FakeEmbedder(dim=4)
+    monkeypatch.setattr(vector_pipeline, "build_embedder", Mock(return_value=emb))
+    calls: list[str] = []
+    monkeypatch.setattr(vector_store, "ensure_collection", lambda kb, dim: calls.append(f"ensure:{kb}:{dim}"))
+    monkeypatch.setattr(vector_store, "upsert_vectors", lambda kb, rows: calls.append(f"upsert:{kb}"))
+    monkeypatch.setattr(
+        vector_store, "delete_by_doc", lambda kb, d: calls.append(f"delvec:{kb}:{d}")
+    )
+
+    asyncio.run(_run_vector_with_session(session, 1, True))
+
+    # 维度取 kb.embedding_dim（4）而不是端点自己报的：collection 早就按建库时的维度定死了
+    assert calls == ["delvec:9:1", "ensure:9:4", "upsert:9"]
+    assert doc.status == DocStatus.READY
+    vector_pipeline.build_embedder.assert_called_once()  # 端点里的 base_url/api_key 得递到构造侧
 
 
 # ==================== Embedder ====================
@@ -806,17 +1091,6 @@ def test_retry_disabled_single_attempt(monkeypatch):
     assert post.await_count == 1
 
 
-def test_get_embedder_registry_and_key_gate(monkeypatch):
-    with pytest.raises(ValueError, match="不支持的 embedding 模型"):
-        get_embedder("openai:text-embedding-3-small")
-    monkeypatch.setattr(settings, "dashscope_api_key", "")
-    with pytest.raises(ValueError, match="DASHSCOPE_API_KEY 未配置"):
-        get_embedder("dashscope:text-embedding-v3")
-    monkeypatch.setattr(settings, "dashscope_api_key", "sk-test")
-    emb = get_embedder("dashscope:text-embedding-v3")
-    assert emb.model == "text-embedding-v3" and emb.dim == 1024
-
-
 # ==================== vector_store 原语 ====================
 class FakeMilvusClient:
     def __init__(self, has: bool = True) -> None:
@@ -879,13 +1153,15 @@ def test_upsert_vectors_wraps_error(milvus_env):
         vector_store.upsert_vectors(9, [{"chunk_id": 1, "doc_id": 2, "vector": [0.1]}])
 
 
-# ==================== MilvusChunkIndexer（两段式）====================
-def _indexer_env(monkeypatch, *, enabled=True, upsert_exc=None):
-    """替身环境：calls 记向量层调用，executed 记 SQL 语句（按形状断言，不模拟行数据）。"""
+# ==================== MilvusVectorIndexer（纯向量层）====================
+def _indexer_env(monkeypatch, *, upsert_exc=None):
+    """替身环境：calls 记向量层调用，executed 记 SQL 语句（按形状断言，不模拟行数据）。
+
+    切片行的写入/清理不在此列——那是 chunk 服务 KbChunkRepository 的活，本类只管向量一半。
+    """
     calls: list[str] = []
     upserted: list[list[dict]] = []
     executed: list = []
-    monkeypatch.setattr(vector_store, "is_enabled", lambda: enabled)
     monkeypatch.setattr(vector_store, "ensure_collection", lambda kb, dim: calls.append(f"ensure:{kb}:{dim}"))
 
     def _upsert(kb, rows):
@@ -897,76 +1173,18 @@ def _indexer_env(monkeypatch, *, enabled=True, upsert_exc=None):
     monkeypatch.setattr(vector_store, "delete_by_doc", lambda kb, doc: calls.append(f"delvec:{kb}:{doc}"))
 
     session = AsyncMock()
-    rows_added: list = []
-    # add_all 被同步调用：用普通 Mock，避免 AsyncMock 产生未 await 的冷回调
-    session.add_all = Mock(side_effect=lambda rows: rows_added.extend(rows))
-    ids = itertools.count(100)
-
-    async def _flush():
-        for r in rows_added:
-            if getattr(r, "id", None) is None:
-                r.id = next(ids)
-    session.flush.side_effect = _flush
 
     async def _execute(stmt):
         executed.append(stmt)
         return SimpleNamespace(rowcount=0)
     session.execute.side_effect = _execute
 
-    indexer = MilvusChunkIndexer(session, dim=2)
-    return indexer, rows_added, calls, executed, upserted
-
-
-def _drafts(*contents: str) -> list[ChunkDraft]:
-    return [ChunkDraft(chunk_index=i, content=c) for i, c in enumerate(contents)]
-
-
-def test_persist_chunks_clears_old_and_returns_ids(monkeypatch):
-    indexer, rows_added, calls, executed, _ = _indexer_env(monkeypatch)
-    out = asyncio.run(indexer.persist_chunks(
-        kb_id=9, document_id=5, drafts=_drafts("a", "b"), create_user_id=5, create_by="admin",
-    ))
-    assert calls == ["delvec:9:5"]                     # 旧向量先清
-    assert "DELETE FROM kb_chunks" in str(executed[0])  # 旧行硬删：唯一约束不容占位
-    assert out == [100, 101]                           # 顺序即 drafts 顺序，编排层据此配向量
-    assert [r.vector_id for r in rows_added] == [None, None]  # ② 只落行，向量下一段
-    indexer._session.commit.assert_not_awaited()        # 提交权在编排层（行要等指纹同批）
-
-
-def test_persist_chunks_empty_still_clears(monkeypatch):
-    """空产物也走一遇：重做场景的旧行/旧向量就靠这一次调用清掉。"""
-    indexer, rows_added, calls, _, _ = _indexer_env(monkeypatch)
-    out = asyncio.run(indexer.persist_chunks(
-        kb_id=9, document_id=5, drafts=[], create_user_id=5, create_by="admin",
-    ))
-    assert out == [] and rows_added == [] and calls == ["delvec:9:5"]
-
-
-def test_persist_chunks_fills_not_null_audit_columns(monkeypatch):
-    """kb_chunks.create_user_id/create_by 非空且无默认：不填就是整批 INSERT 撞 1048。
-
-    这条不是为“审计好看”：失败发生在 flush，会话随之被打断，连文档的 failed 状态都会连带丢。
-    """
-    indexer, rows_added, *_ = _indexer_env(monkeypatch)
-    asyncio.run(indexer.persist_chunks(
-        kb_id=9, document_id=5, drafts=_drafts("a", "b"), create_user_id=5, create_by="admin",
-    ))
-    assert [(r.create_user_id, r.create_by) for r in rows_added] == [(5, "admin"), (5, "admin")]
-
-
-def test_persist_chunks_disabled_vector_layer_rows_only(monkeypatch):
-    """向量层未启用：不碰 Milvus，但 MySQL 侧清理与落行照跑（降级只降级向量）。"""
-    indexer, rows_added, calls, executed, _ = _indexer_env(monkeypatch, enabled=False)
-    out = asyncio.run(indexer.persist_chunks(
-        kb_id=9, document_id=5, drafts=_drafts("a"), create_user_id=5, create_by="admin",
-    ))
-    assert calls == [] and out == [100]
-    assert rows_added[0].vector_id is None
-    assert "DELETE FROM kb_chunks" in str(executed[0])
+    indexer = MilvusVectorIndexer(session, dim=2)
+    return indexer, calls, executed, upserted
 
 
 def test_attach_vectors_upserts_and_backfills(monkeypatch):
-    indexer, _, calls, executed, upserted = _indexer_env(monkeypatch)
+    indexer, calls, executed, upserted = _indexer_env(monkeypatch)
     asyncio.run(indexer.attach_vectors(
         kb_id=9, document_id=5, chunk_ids=[100, 101], vectors=[[0.1, 0.2], [0.3, 0.4]],
     ))
@@ -981,7 +1199,7 @@ def test_attach_vectors_upserts_and_backfills(monkeypatch):
 
 def test_attach_vectors_ensures_collection_once(monkeypatch):
     """逐批写向量不该每批多一次 has_collection 往返。"""
-    indexer, _, calls, _, _ = _indexer_env(monkeypatch)
+    indexer, calls, _, _ = _indexer_env(monkeypatch)
     for chunk_ids, vecs in (([100], [[0.1, 0.2]]), ([101], [[0.3, 0.4]])):
         asyncio.run(indexer.attach_vectors(kb_id=9, document_id=5, chunk_ids=chunk_ids, vectors=vecs))
     assert calls.count("ensure:9:2") == 1 and calls.count("upsert:9") == 2
@@ -989,16 +1207,16 @@ def test_attach_vectors_ensures_collection_once(monkeypatch):
 
 def test_attach_vectors_failure_does_not_wipe_document(monkeypatch):
     """单批失败就地向上抛：不清整篇——别的批次是已经付过账的检查点，重放靠 upsert 幂等抹平。"""
-    indexer, _, calls, _, _ = _indexer_env(
+    indexer, calls, _, _ = _indexer_env(
         monkeypatch, upsert_exc=vector_store.VectorStoreError("boom")
     )
     with pytest.raises(vector_store.VectorStoreError):
         asyncio.run(indexer.attach_vectors(kb_id=9, document_id=5, chunk_ids=[100], vectors=[[0.1, 0.2]]))
-    assert calls == ["ensure:9:2", "upsert:9"]  # 没有第二次 delvec：不反向清整篇
+    assert calls == ["ensure:9:2", "upsert:9"]  # 没有 delvec：不反向清整篇
 
 
 def test_attach_vectors_length_mismatch_raises(monkeypatch):
-    indexer, _, calls, _, _ = _indexer_env(monkeypatch)
+    indexer, calls, _, _ = _indexer_env(monkeypatch)
     with pytest.raises(ValueError, match="不符"):
         asyncio.run(indexer.attach_vectors(
             kb_id=9, document_id=5, chunk_ids=[100], vectors=[[0.1, 0.2], [0.3, 0.4]],
@@ -1007,6 +1225,15 @@ def test_attach_vectors_length_mismatch_raises(monkeypatch):
 
 
 def test_attach_vectors_empty_batch_is_noop(monkeypatch):
-    indexer, _, calls, executed, _ = _indexer_env(monkeypatch)
+    indexer, calls, executed, _ = _indexer_env(monkeypatch)
     asyncio.run(indexer.attach_vectors(kb_id=9, document_id=5, chunk_ids=[], vectors=[]))
     assert calls == [] and executed == []
+
+
+def test_delete_vectors_touches_only_the_vector_layer(monkeypatch):
+    """重切后的孤儿向量清理：只发 Milvus 删除，不动 MySQL 行，也不自己提交。"""
+    indexer, calls, executed, _ = _indexer_env(monkeypatch)
+    asyncio.run(indexer.delete_vectors(kb_id=9, document_id=5))
+    assert calls == ["delvec:9:5"]
+    assert executed == []
+    indexer._session.commit.assert_not_awaited()  # 提交权始终在编排层

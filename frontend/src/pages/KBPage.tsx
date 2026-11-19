@@ -1,5 +1,6 @@
 /**
  * 知识库页：展示"我的知识库"列表 + 新建入口。
+ * 游客可进页（全站开放）：列表接口需登录，未登录不发请求、主体区换 GuestLoginCard 引导。
  * 新建走弹窗（KbFormModal）；成功后关弹窗、乐观前置新库到列表并弹 Toast。
  * 列表接口 GET /api/kb/v1/bases；创建 POST 同名返回 409（弹窗内就地提示）。
  * 「共享」弹可见性选择对话框（KbShareModal），PATCH /bases/{id} 真实提交 visibility。
@@ -8,6 +9,8 @@ import { useCallback, useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { listKnowledgeBases, VISIBILITY_LABELS } from '@/lib/kb'
 import type { KbVisibility, KnowledgeBase } from '@/lib/kb'
+import { getToken } from '@/lib/auth'
+import GuestLoginCard from '@/components/auth/GuestLoginCard'
 import KbFormModal from '@/components/kb/KbFormModal'
 import KbShareModal from '@/components/kb/KbShareModal'
 import Toast from '@/components/ui/Toast'
@@ -25,6 +28,8 @@ function formatDate(iso: string): string {
 
 export default function KBPage() {
   const navigate = useNavigate()
+  // 本页取数全部依赖登录态，组件生命周期内不跨登录切换（登录后回跳会重挂载），进页时快照即可
+  const loggedIn = getToken() !== null
   const [kbs, setKbs] = useState<KnowledgeBase[]>([])
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState('')
@@ -34,6 +39,7 @@ export default function KBPage() {
   const [toast, setToast] = useState<ToastState | null>(null)
 
   const refresh = useCallback(async () => {
+    if (!loggedIn) return // 游客不发请求，避免裸 401 错误条
     setLoading(true)
     setLoadError('')
     try {
@@ -43,7 +49,7 @@ export default function KBPage() {
     } finally {
       setLoading(false)
     }
-  }, [])
+  }, [loggedIn])
 
   useEffect(() => {
     void refresh()
@@ -90,16 +96,18 @@ export default function KBPage() {
         </div>
         <button
           type="button"
-          onClick={() => setModalOpen(true)}
-          className="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white transition hover:bg-indigo-500 active:scale-[.99]"
+          onClick={() => (loggedIn ? setModalOpen(true) : navigate('/login', { state: { from: '/kb' } }))}
+          className="rounded-lg bg-gray-900 px-4 py-2 text-sm font-medium text-white transition hover:bg-black active:scale-[.99]"
         >
           + 新建知识库
         </button>
       </div>
 
-      {/* 主体状态区 */}
+      {/* 主体状态区：游客 → 登录引导；登录态 → 加载/错误/空/列表 */}
       <div className="mt-6">
-        {loading ? (
+        {!loggedIn ? (
+          <GuestLoginCard description="知识库与你的账号绑定，登录或注册后即可创建、共享和管理。" />
+        ) : loading ? (
           <p className="py-16 text-center text-sm text-gray-400">加载中…</p>
         ) : loadError ? (
           <div className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-600">
@@ -118,7 +126,7 @@ export default function KBPage() {
             <button
               type="button"
               onClick={() => setModalOpen(true)}
-              className="text-sm font-medium text-indigo-600 hover:text-indigo-500"
+              className="text-sm font-medium text-gray-900 underline underline-offset-2 hover:text-gray-600"
             >
               创建第一个知识库
             </button>
@@ -132,7 +140,7 @@ export default function KBPage() {
                 tabIndex={0}
                 onClick={() => navigate(`/kb/${kb.id}`)}
                 onKeyDown={(e) => cardKeyDown(e, kb)}
-                className="flex cursor-pointer flex-col rounded-xl border border-gray-200 bg-white p-4 shadow-sm outline-none transition hover:shadow-md focus-visible:ring-2 focus-visible:ring-indigo-400"
+                className="flex cursor-pointer flex-col rounded-xl border border-gray-200 bg-white p-4 shadow-sm outline-none transition hover:shadow-md focus-visible:ring-2 focus-visible:ring-gray-400"
               >
                 <div className="flex items-start justify-between gap-2">
                   <h3 className="truncate text-base font-medium text-gray-900" title={kb.name}>
@@ -141,7 +149,7 @@ export default function KBPage() {
                   <div className="flex shrink-0 items-center gap-1.5">
                     {/* 非私有时提示共享状态；private 不占位 */}
                     {kb.visibility !== 'private' && (
-                      <span className="rounded-full bg-indigo-50 px-2 py-0.5 text-xs text-indigo-600">
+                      <span className="rounded-full bg-gray-100 px-2 py-0.5 text-xs text-gray-600">
                         {VISIBILITY_LABELS[kb.visibility as KbVisibility] ?? kb.visibility}
                       </span>
                     )}
@@ -161,7 +169,7 @@ export default function KBPage() {
                 <button
                   type="button"
                   onClick={(e) => handleShare(e, kb)}
-                  className="mt-2.5 self-start rounded-md border border-indigo-200 px-2.5 py-1 text-xs font-medium text-indigo-600 transition hover:bg-indigo-50"
+                  className="mt-2.5 self-start rounded-md border border-gray-300 px-2.5 py-1 text-xs font-medium text-gray-700 transition hover:bg-gray-50"
                 >
                   共享
                 </button>

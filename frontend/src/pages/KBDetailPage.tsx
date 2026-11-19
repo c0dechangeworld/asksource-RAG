@@ -1,5 +1,6 @@
 /**
  * 知识库详情页（左右布局）：桌面 lg+ 左库信息(1/3、可收起) + 右库内文档列表(2/3)；窄屏自动回退为上下堆叠。
+ * 游客可进页（全站开放）：详情/文档接口需登录，未登录不发请求、主体区换 GuestLoginCard 引导。
  * 数据来自 GET /api/kb/v1/bases/{id} 与 GET /api/kb/v1/bases/{id}/documents；
  * 非本人库(403)/不存在(404) 由 http 抛出后在页面内提示。
  * 「上传文档」为真实上传：选文件即 POST /api/kb/v1/bases/{id}/documents/upload（multipart），成功后刷新文档列表。
@@ -10,6 +11,8 @@ import type { ChangeEvent, ReactNode } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
 import { deleteDocument, getKnowledgeBase, ingestDocument, listDocuments, uploadDocument } from '@/lib/kb'
 import type { KbDocument, KnowledgeBase } from '@/lib/kb'
+import { getToken } from '@/lib/auth'
+import GuestLoginCard from '@/components/auth/GuestLoginCard'
 import Toast from '@/components/ui/Toast'
 
 function formatDate(iso: string): string {
@@ -32,7 +35,9 @@ function formatBytes(n: number): string {
   return `${i === 0 ? val : val.toFixed(1)} ${units[i]}`
 }
 
-/** 处理进行中的中间态：此期间禁用摄取/删除，避免并发重处理或边删边写 */
+/** 处理进行中的中间态：此期间禁用摄取/删除，避免并发重处理或边删边写。
+ * chunked 故意不在内：那是 chunk→vector 交接后的稳定停点（唤醒可能丢），停在这儿就得让用户能重摄。
+ * 后端同一套划分见 document_processor.IN_FLIGHT_STATUSES，改一边必须改另一边。*/
 const IN_FLIGHT_STATUSES = new Set(['parsing', 'chunking', 'embedding'])
 
 /** 元信息行：左标签右值，值缺省显示占位破折号 */
@@ -49,6 +54,8 @@ export default function KBDetailPage() {
   const { id } = useParams<{ id: string }>()
   const navigate = useNavigate()
   const kbId = Number(id)
+  // 取数全部依赖登录态，进页时快照即可（登录后回跳会重挂载）
+  const loggedIn = getToken() !== null
 
   const [kb, setKb] = useState<KnowledgeBase | null>(null)
   const [docs, setDocs] = useState<KbDocument[]>([])
@@ -63,6 +70,11 @@ export default function KBDetailPage() {
   const [infoOpen, setInfoOpen] = useState(true)
 
   const load = useCallback(async () => {
+    if (!loggedIn) {
+      // 游客不发请求，避免裸 401 错误条
+      setLoading(false)
+      return
+    }
     if (!Number.isInteger(kbId) || kbId <= 0) {
       setError('知识库 ID 无效')
       setLoading(false)
@@ -79,7 +91,7 @@ export default function KBDetailPage() {
     } finally {
       setLoading(false)
     }
-  }, [kbId])
+  }, [kbId, loggedIn])
 
   useEffect(() => {
     void load()
@@ -157,7 +169,9 @@ export default function KBDetailPage() {
         </button>
       </div>
 
-      {loading ? (
+      {!loggedIn ? (
+        <GuestLoginCard description="登录后可查看该知识库的详情与文档。若还没有账号，注册即可开始。" />
+      ) : loading ? (
         <p className="py-16 text-center text-sm text-gray-400">加载中…</p>
       ) : error ? (
         <div className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-600">
@@ -206,7 +220,7 @@ export default function KBDetailPage() {
                 type="button"
                 disabled={uploading}
                 onClick={() => fileInputRef.current?.click()}
-                className="shrink-0 rounded-lg bg-indigo-600 px-3 py-1.5 text-sm font-medium text-white transition hover:bg-indigo-500 active:scale-[.99] disabled:cursor-not-allowed disabled:opacity-60"
+                className="shrink-0 rounded-lg bg-gray-900 px-3 py-1.5 text-sm font-medium text-white transition hover:bg-black active:scale-[.99] disabled:cursor-not-allowed disabled:opacity-60"
               >
                 {uploading ? '上传中…' : '+ 上传文档'}
               </button>
@@ -272,7 +286,7 @@ export default function KBDetailPage() {
                                   type="button"
                                   disabled={busy !== undefined || inFlight}
                                   onClick={() => void onIngest(doc)}
-                                  className="rounded-md border border-indigo-200 px-2.5 py-1 text-xs font-medium text-indigo-600 transition hover:bg-indigo-50 disabled:cursor-not-allowed disabled:opacity-50"
+                                  className="rounded-md border border-gray-300 px-2.5 py-1 text-xs font-medium text-gray-700 transition hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-50"
                                   title={inFlight ? '处理中，暂不可重复摄取' : '解析→切分→嵌入→入库'}
                                 >
                                   {busy === 'ingest' ? '提交中…' : '摄取'}

@@ -4,9 +4,9 @@
 
 | 文件 | 作用 |
 |---|---|
-| `docker-compose.yml` | 编排 db / backend / frontend 三个服务 |
-| `.env.example` | 环境变量模板（数据库密码、密钥、worker 数等） |
-| `backend/Dockerfile` + `backend/docker-entrypoint.sh` | 后端镜像；启动前自动跑 `alembic upgrade head` |
+| `docker-compose.yml` | 编排 db / backend(api) / chunk-svc / vector-svc / frontend 五个服务 |
+| `.env.example` | 环境变量模板（数据库密码、密钥、worker 数、服务间共享密钥等） |
+| `backend/{api,chunk,vector}_service/Dockerfile` + `backend/docker-entrypoint.sh` | **三个镜像、三份 requirements**：`SERVICE_ROLE=api\|chunk\|vector` 固化在各自镜像里，依赖归属见下表；alembic 只随 api 镜像，仅它启动前跑 `alembic upgrade head` |
 | `frontend/Dockerfile` | 前端多阶段：`pnpm build` 产物 → Nginx 镜像 |
 | `deploy/nginx.conf` | Nginx：SPA 静态托管 + `/api/` 反代后端（前后端同域） |
 | `deploy/backup.sh` | 每日 `mysqldump` 备份脚本 |
@@ -14,9 +14,31 @@
 架构一览：
 
 ```
-用户 ──80/443──▶ frontend(Nginx)  ──/api/──▶  backend(uvicorn x2) ──▶  db(MySQL 8)
-                  └─ 静态 dist                    └─ 只读挂载 keys/       └─ 卷 mysql_data（不对公网）
+用户 ──80/443──▶ frontend(Nginx) ──/api/──▶ backend(api, uvicorn x2) ──▶ db(MySQL 8)
+                  └─ 静态 dist              │  只读挂载 keys/            ▲
+                                             │ HTTP 触发（只传 ID）        │ 三方共用
+                                             ▼                           │
+                                    chunk-svc:8001 ──HTTP──▶ vector-svc:8002
+                                    解析+切分落行           逐批嵌入 + Milvus 唯一出口
+                                                          └──▶ Milvus(独立服务器)
 ```
+
+摄取链路的内存隔离是拆服务的全部目的：**解析 OOM 只会带走 chunk-svc**，接口、已落库的
+切片、向量写入都不受牵连（拆分动机见 [ingest_contract](../backend/common/core/ingest_contract.py)）。
+
+### 依赖归属（三份 requirements 各装什么）
+
+| 依赖 | api | chunk | vector | 依据 |
+|---|---|---|---|---|
+| `fastapi` `uvicorn[standard]` `sqlalchemy[asyncio]` `aiomysql` `pydantic-settings` `httpx` | ✓ | ✓ | ✓ | 三进程都要跑 ASGI、读写 MySQL、发/收服务间 HTTP |
+| `alembic` | ✓ | — | — | 表结构只归 api：三进程同时 upgrade 会互踩 `alembic_version`（alembic 无跨进程锁） |
+| `PyJWT` `argon2-cffi` `email-validator` | ✓ | — | — | 只有 api 签发/校验令牌、哈希密码、用 `EmailStr` |
+| `cryptography` | ✓ | — | ✓ | api 加密嵌入端点 api_key，vector 解开它（同一个 `SECRET_KEY`）；chunk 不读任何密文 |
+| `python-docx` `python-pptx` `openpyxl` `pymupdf4llm` `rapidocr` | — | ✓ | — | 解析族只随 chunk（rapidocr 常驻 ~300MB 只占它那份配额） |
+| `pymilvus` | — | — | ✓ | Milvus 出口收敛到 vector，api 的删向量动作转调它 |
+
+本机开发一次装全：`pip install -r backend/requirements-dev.txt`（它 `-r` 引上表三份 + pytest）；
+镜像里只装自己那一份，装漏了构建后 import 期就崩——归属不再靠注释自觉。
 
 ---
 
@@ -61,7 +83,7 @@ cd /opt/asksourcerag
 
 ## 3. 生成 JWT 密钥对（RS256）
 
-后端 [security.py](../backend/app/core/security.py) 用私钥签发、公钥验签，密钥从 `backend/keys/` 读取，且 compose 以**只读卷**挂载，不进镜像。
+后端 [security.py](../backend/api_service/security.py) 用私钥签发、公钥验签（只随 api 镜像；另一半天静态密钥加解密在 [crypto.py](../backend/common/core/crypto.py)，api 与 vector 共用），密钥从 `backend/keys/` 读取，且 compose 以**只读卷**挂载，不进镜像。
 
 ```bash
 mkdir -p backend/keys
@@ -88,7 +110,12 @@ chmod 600 .env
 | `DB_ROOT_PASSWORD` | MySQL root 密码 | 强随机串 |
 | `DB_USER` / `DB_PASSWORD` | 业务库账号/密码 | 强随机串 |
 | `DB_NAME` | 库名 | 默认 `asksource` 即可 |
-| `SECRET_KEY` | 非 JWT 随机密钥 | `python3 -c "import secrets;print(secrets.token_urlsafe(48))"` |
+| `SECRET_KEY` | 非 JWT 随机密钥；**同时是嵌入端点 api_key 的 Fernet 派生密钥** | `python3 -c "import secrets;print(secrets.token_urlsafe(48))"` |
+| `INTERNAL_API_TOKEN` | api↔chunk↔vector 的服务间共享密钥 | `python3 -c "import secrets;print(secrets.token_urlsafe(32))"` |
+
+`SECRET_KEY` 必须在三个 Python 服务间保持一致（compose 已同源注入）：它变了，库里存的嵌入端点密文就解不开，整条向量链路停摆。
+
+三个服务地址（`http://chunk-svc:8001` / `http://vector-svc:8002`）**不用手写**——compose 按服务名写死了，容器网络内互达即可；两个内部服务不映射宿主机端口。
 
 `DATABASE_URL` **不用手写**——compose 会用 `DB_USER/DB_PASSWORD/DB_NAME` 自动拼成指向 `db` 服务、走容器内网的地址。
 
@@ -102,11 +129,16 @@ docker compose build           # 首次会拉基础镜像 + 装依赖 + 前端 p
 docker compose up -d           # 后台启动；db 健康后 backend 自动跑 alembic 迁移
 ```
 
+> `build` 会分别为 backend / chunk-svc / vector-svc 各跑一次：三份构建配置完全相同（同一镜像三种角色），
+> 后两次全靠层缓存命中，几秒结束，不必改成手工 tag 复用。
+
 查看状态与日志：
 
 ```bash
 docker compose ps
-docker compose logs -f backend     # 应看到「数据库已就绪 → alembic upgrade head → 启动 uvicorn」
+docker compose logs -f backend     # 应看到「数据库已就绪 → alembic upgrade head → 启动 uvicorn: role=api」
+docker compose logs -f chunk-svc   # role=chunk；不跑迁移（表结构只归 api）
+docker compose logs -f vector-svc  # role=vector
 docker compose logs -f db
 ```
 
@@ -115,6 +147,9 @@ docker compose logs -f db
 ```bash
 curl -i http://127.0.0.1/health            # 期望 {"status":"ok",...}
 curl -i http://127.0.0.1/api/auth/v1/...   # 走 Nginx 反代到后端
+# 摄取链路只有容器内可达，从 backend 容器里探一下两个对端健康检查：
+docker compose exec backend python -c "import httpx;print(httpx.get('http://chunk-svc:8001/health').json())"
+docker compose exec backend python -c "import httpx;print(httpx.get('http://vector-svc:8002/health').json())"
 ```
 
 浏览器访问服务器公网 IP，应看到前端登录页；注册/登录能拿到 token 即打通。
@@ -190,6 +225,8 @@ sudo ufw enable
 
 - `db` 服务**没有**对宿主机映射 3306（compose 里刻意省略 ports），只在容器内网可达，无需额外防护，但别手贱加 `ports: "3306:3306"`。
 - `backend` 的 8000 同理不映射，仅经 Nginx 反代。
+- `chunk-svc:8001` / `vector-svc:8002` 也不映射：它们只吃容器内网调用，且还要 `X-Internal-Token`。
+  不对外监听不等于不用鉴权——被内部误调一次就是真金白银的 embedding 配额。
 
 ---
 
@@ -198,27 +235,34 @@ sudo ufw enable
 | 场景 | 命令 |
 |---|---|
 | 改代码后发版 | `git pull && docker compose build && docker compose up -d` |
-| 只重建后端 | `docker compose up -d --build backend` |
+| 只重建后端三个服务 | `docker compose up -d --build backend chunk-svc vector-svc`（三份 Dockerfile 各建一个镜像；compose 服务名 `backend` 就是 api 镜像） |
+| 只重启摄取链路 | `docker compose restart chunk-svc vector-svc`（不影响接口可用性） |
 | 只重建前端 | `docker compose up -d --build frontend` |
-| 看资源占用 | `docker stats`（关注 backend/db 是否逼近 mem_limit） |
+| 看资源占用 | `docker stats`（关注 chunk-svc 是否逼近 mem_limit，它是内存大户） |
 | 进后端容器 | `docker compose exec backend bash` |
 | 进 MySQL | `docker compose exec db mysql -u"$DB_USER" -p"$DB_PASSWORD" "$DB_NAME"` |
-| 手动跑迁移 | `docker compose exec backend alembic upgrade head` |
+| 手动跑迁移 | `docker compose exec backend alembic upgrade head`（迁移只属 api 角色） |
 | 全部停止（**数据保留在卷**） | `docker compose down` |
 | 停止并**删除数据卷**（危险，清空数据库） | `docker compose down -v` |
 | 磁盘清理悬空镜像 | `docker image prune -f` |
 
-内存提示：4G 机器上 `db≈1G / backend≈1G / frontend≈128M`。若 `docker stats` 显示 backend 常触顶或 OOM，把 `.env` 的 `UVICORN_WORKERS` 降为 1 后重建后端。
+内存提示：4G 机器上 `db≈1G / chunk-svc≈1G / backend≈512M / vector-svc≈384M / frontend≈128M`（共约 3G，余下留给系统）。
+
+- **chunk-svc 触顶/被 OOM kill 是设计内的失败面**：它杀自己，接口与已落库切片不受影响。先看 `docker compose logs chunk-svc` 里是哪篇文档，把 `.env` 的 `INGEST_LARGE_CONCURRENCY` 保持 1，必要时调低 `UPLOAD_MAX_BYTES` 或置 `OCR_ENABLED=false`（模型常驻 ~300MB）。
+- backend 常触顶则把 `.env` 的 `UVICORN_WORKERS` 降为 1 后重建后端。
+- 文档停在 `chunked` 不是故障：那是 chunk→vector 交接后的稳定停点（唤醒丢了）。用户重摄一次即可，指纹一致时**只补向量、不重解析**。
+- 日志目录 `./logs/{backend,chunk,vector}` 由 Docker 首建新目录时为 root 所有，容器内非 root 写不进去——应用会自动降级为仅 stdout（`docker logs` 仍完整），要落盘就预建并 `chown -R 10001:10000 logs/`。
 
 ---
 
 ## 10. 上线检查清单（Checklist）
 
-- [ ] `docker compose ps` 三个服务均 `Up`，db 为 `healthy`
+- [ ] `docker compose ps` 五个服务均 `Up`，db 为 `healthy`
 - [ ] `curl http://<IP>/health` 返回 ok
 - [ ] 注册 → 登录 → 访问受保护接口 → 令牌自动续期，全流程通过
+- [ ] 上传一篇文档并点摄取：状态能走到 `parsing → chunking → embedding → ready`（卡在 `chunked` 说明 vector-svc 没醒，重摄一次即可）
 - [ ] `.env`、`backend/keys/` 权限为 600/644，且未出现在 `git status`
-- [ ] 安全组只开 22/80/443，3306/8000 不对公网
+- [ ] 安全组只开 22/80/443，3306/8000/8001/8002 不对公网
 - [ ] 备份 cron 已配置，且**已做过一次恢复演练**
 - [ ] 备份同步到 OSS/COS 或异地机器
 - [ ] （如上线域名）HTTPS 证书与 301 跳转已生效
@@ -231,7 +275,7 @@ sudo ufw enable
 
 ### 11.1 架构变迁
 
-- 起步阶段：应用机 2C4G 内存已被 `MySQL 1G + backend 1G + nginx 128M + 系统` 占满，起不了三件套（官方下限 ~4G），所以用进程内文件库 milvus-lite。
+- 起步阶段：应用机 2C4G 内存不够，起不了三件套（官方下限 ~4G），所以用进程内文件库 milvus-lite。
 - 现状：新购专用向量库服务器，三件套独立部署；应用机只留一个 `http://` 连接串。
 - 接入层始终只认 `MILVUS_URI`（lite/server 同一套 `MilvusClient` API），本次切换只改了配置/部署/依赖，业务代码未动。
 
@@ -250,14 +294,14 @@ sudo ufw enable
 3. 拷走 `deploy/milvus-server/docker-compose.yml`，同目录建 `.env` 填 `MINIO_ROOT_USER/MINIO_ROOT_PASSWORD`（值独占一行，勿用行内 #）。⚠ 这两个值同时被 milvus 服务读取并透传为 `MINIO_ACCESS_KEY_ID/MINIO_SECRET_ACCESS_KEY`——**对象存储凭据两端必须一致**，否则 Milvus 会拿默认 `minioadmin` 去连自定口令的 MinIO，鉴权失败导致 DataCoord 起不来、容器崩溃重启循环（详见 11.5 排障）。
 4. 预建数据目录并按运行用户设属主：`mkdir -p data/milvus data/etcd data/minio`；其中 `data/milvus` 需 `chown -R 1000:1000 data/milvus`（milvus 容器以 uid=1000 运行），`data/etcd`、`data/minio` **保持 root**（对应容器以 root 运行，改动反会搞坏）。
 5. `docker compose up -d`；确认三容器都稳定 `Up`，尤其 `docker inspect asr_milvus --format '{{.RestartCount}}'` 应为 0（不再反复重启）。在应用机上验证连通：`curl -v <内网IP>:19530`（TCP 能通即可，gRPC 不响应 HTTP 正文）。
-6. 应用机根 `.env` 填 `MILVUS_URI`，`docker compose up -d --force-recreate backend`；backend 日志出现「Milvus 客户端已连接」即打通。
+6. 应用机根 `.env` 填 `MILVUS_URI`，`docker compose up -d --force-recreate vector-svc`；**只有 vector-svc 需要这个变量**（Milvus 的读写出口已收敛到它，backend/chunk-svc 不直连向量库），所以不用重建其他服务。vector-svc 日志出现「Milvus 客户端已连接」即打通。
 7. 存量：milvus-lite 无历史数据，属**干净切换、无需迁移**；首次有文档摄取时由流水线懒建 collection 并写向量。应用机残留的 `data/milvus-lite/` 可归档删除。
 
 版本线：compose 现锁 **milvus v2.5.27**（2C4G 上更省内存、更稳；与 `pymilvus>=2.5,<3.0` 同代兼容）。**v2.6.x 亦可跑**（11.5 那次崩溃与版本无关），需要 2.6 新特性时把镜像换回 `milvusdb/milvus:v2.6.x` 即可，凭据修复对两版通用。**不要升 3.0**——2.x→3.0 是断点换代（Storage V3/Woodpecker，写入后镜像不可回滚）。
 
 ### 11.4 内存预算（新服务器 4G）
 
-`milvus 2.5g + etcd 512m + minio 768m ≈ 3.8g`，靠 swap 兜底；摄取高峰（PDF 解析不在本机，向量写入小批）风险可控。若 9001 控制台不需要，compose 已默认不启用。应用机侧 backend 镜像不再装 `milvus-lite`，重建镜像后体积略降。
+`milvus 2.5g + etcd 512m + minio 768m ≈ 3.8g`，靠 swap 兜底；摄取高峰（PDF 解析不在本机，向量写入小批）风险可控。若 9001 控制台不需要，compose 已默认不启用。应用机侧不再装 `milvus-lite`（镜像里连 pymilvus 也只给 vector-svc 用），重建镜像后体积略降。
 
 > 运维提醒：本方案下向量层从“进程内”变“网络依赖”，新服务器宕机 = 摄取/检索的向量链路不可用（MySQL 切片仍在）；健康检查与重启策略（restart: unless-stopped）已内置，备份只需管 `data/` 三目录 + 必要时全量重摄取兜底。
 
@@ -272,4 +316,6 @@ sudo ufw enable
 
 ## 附：开发 vs 生产启动的区别（为什么不能直接用 run.sh 上线）
 
-`backend/run.sh`、`frontend/run.sh` 是**开发脚本**：后端带 `--reload`、绑 `127.0.0.1`，前端用 `pnpm dev` 起 Vite dev server（其代理只在开发期生效）。生产改用本套 Docker 编排：后端多 worker 无 reload、前端是打包静态产物、`/api` 转发交给 Nginx。两套并存、互不影响，本地开发照旧 `./run.sh`。
+`run.sh`（项目根与 backend/、frontend/ 各一份）是**开发脚本**：后端带 `--reload`、绑 `127.0.0.1`，前端用 `pnpm dev` 起 Vite dev server（其代理只在开发期生效）。生产改用本套 Docker 编排：后端多 worker 无 reload、前端是打包静态产物、`/api` 转发交给 Nginx。两套并存、互不影响。
+
+本地开发跟拆分前一样只敲一条 `./run.sh`：它会一次拉起 **api(8000) + chunk(8001) + vector(8002) 三个进程**（可用 `./run.sh chunk|vector` 单独重启某一段），并在 `backend/.env` 未写时自动把两个下游地址补成回环地址。只起一个进程不再有“全链路兼作”这个退路：`CHUNK_SERVICE_URL` 为空时摄取端点直接报错，而不是静默卡在 pending。

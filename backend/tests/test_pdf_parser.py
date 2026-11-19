@@ -23,8 +23,8 @@ from pathlib import Path
 import pymupdf
 import pytest
 
-from app.core.parsers.pdf import PdfParser, is_scanned_pdf
-from app.services.document_processor import (
+from chunk_service.parsers.pdf import PdfParser, is_scanned_pdf
+from common.core.ingest_contract import (
     BlockKind,
     DocumentSource,
     OcrEngine,
@@ -176,7 +176,7 @@ def test_scanned_pages_are_not_rendered_without_extractor():
     旧行为是先烧渲染再在 parse 里抛错——那笔字节没有任何消费者（生产不注提取器）。
     本条钉住新契约；抛错本身由 test_scan_page_without_extractor_raises 守住。
     """
-    from app.core.parsers.pdf import _extract
+    from chunk_service.parsers.pdf import _extract
 
     res = _extract(_scan_pdf(with_text_page=True), scan_dpi=200, with_extractor=False)
 
@@ -186,7 +186,7 @@ def test_scanned_pages_are_not_rendered_without_extractor():
 
 def test_scanned_pages_are_rendered_when_extractor_present():
     """有消费者时才渲染：注入提取器后整页 PNG 照旧产出（行为不变）。"""
-    from app.core.parsers.pdf import _extract
+    from chunk_service.parsers.pdf import _extract
 
     res = _extract(_scan_pdf(with_text_page=True), scan_dpi=200, with_extractor=True)
 
@@ -196,7 +196,7 @@ def test_scanned_pages_are_rendered_when_extractor_present():
 
 def _spy_extract(monkeypatch, captured: dict):
     """包一层真 _extract：记下返回时的 res 对象与其当时的字节量。"""
-    from app.core.parsers import pdf as pdf_mod
+    from chunk_service.parsers import pdf as pdf_mod
 
     real = pdf_mod._extract
 
@@ -464,7 +464,7 @@ def test_furniture_below_page_threshold_is_kept():
 
 def test_demote_sentence_headings_rule():
     """B 规则直测：句号（。/．）结尾的 ATX 行去 # 降级；真标题与普通行原样。"""
-    from app.core.parsers.pdf import _demote_sentence_headings
+    from chunk_service.parsers.pdf import _demote_sentence_headings
 
     out = _demote_sentence_headings([
         "## 5. 将命令粘贴到 PowerShell窗口中。",
@@ -512,7 +512,7 @@ def test_isolated_number_block_kept():
 
 def test_merge_split_headings_rule():
     """D 规则直测：同级相邻+后段无编号+前长后短才合并；护栏不过的原样保留。"""
-    from app.core.parsers.pdf import _merge_split_headings
+    from chunk_service.parsers.pdf import _merge_split_headings
 
     # 真实断行案例（p9 双栏）：前段非空 20 字≥阈、后段“栏…”短且无编号 → 并，CJK 边界直拼
     out = _merge_split_headings([
@@ -541,7 +541,7 @@ def test_merge_split_headings_rule():
 
 def test_preprocess_md_lines_b_then_d_order():
     """B→D 流水线：步骤句先降级，D 不会把带编号伪同级标题当续行吸走。"""
-    from app.core.parsers.pdf import _preprocess_md_lines
+    from chunk_service.parsers.pdf import _preprocess_md_lines
 
     lines = _preprocess_md_lines(
         "### 5. 将命令粘贴到 PowerShell窗口中。\n"
@@ -554,7 +554,7 @@ def test_preprocess_md_lines_b_then_d_order():
 
 def test_demote_doc_title_rule():
     """E 规则直测：与元数据 title 同文（行内标记/空白/大小写差异豁免）的标题行降级；异文与空 title 不动。"""
-    from app.core.parsers.pdf import _demote_doc_title
+    from chunk_service.parsers.pdf import _demote_doc_title
 
     out = _demote_doc_title([
         "# **Word** 文档特性全集示例",
@@ -758,7 +758,7 @@ def test_table_caption_without_number_short_circuits():
 
 def test_caption_regex_guards_prose_without_space_after_prefix():
     """无编号形态的空白护栏："图中/图片/表格"等句首无空白，不得误认成图注。"""
-    from app.core.parsers.pdf import _CAPTION_RE, _TABLE_CAPTION_RE
+    from chunk_service.parsers.pdf import _CAPTION_RE, _TABLE_CAPTION_RE
 
     for prose in ("图中展示了系统架构", "图片锚定在页面或段落上", "表格清单如下", "图表能直观反映趋势"):
         assert not _CAPTION_RE.match(prose), prose
@@ -810,7 +810,7 @@ def test_rapidocr_engine_filters_low_confidence_lines():
     """RapidOcrEngine 适配器：按置信度过滤行（假引擎验解析，不跑真模型）。"""
     from types import SimpleNamespace
 
-    from app.core.ocr import RapidOcrEngine
+    from chunk_service.ocr import RapidOcrEngine
 
     class _FakeRapid:
         def __call__(self, img):
@@ -849,13 +849,13 @@ def test_corrupt_pdf_raises():
 
 # ==================== 注册与协作 ====================
 def test_pdf_registered_in_factory():
-    from app.services.document_processor import get_parser
+    from chunk_service.processor import get_parser
 
     assert isinstance(get_parser("pdf"), PdfParser)
 
 
 def test_pdf_blocks_flow_into_splitter_with_pages():
-    from app.core.splitters import HeadingAwareSplitter
+    from chunk_service.splitters import HeadingAwareSplitter
 
     doc = _parse(PdfParser(), _text_pdf())
     # 关碎块护栏：本例验证逐节页码聚合透传，小节须各自独立成块
@@ -991,8 +991,8 @@ def test_real_sample_production_assembly_has_no_stub_and_has_ocr():
     这条验证生产链路实际可达的产物：桩文本绝无出现，图内文字由本地 OCR 带回。
     OCR 不可用（未装 rapidocr / OCR_ENABLED=false）时跳过，与 get_ocr 降级语义一致。
     """
-    from app.core.ocr import get_ocr
-    from app.core.parsers import get_parser
+    from chunk_service.ocr import get_ocr
+    from chunk_service.parsers import get_parser
 
     if get_ocr() is None:
         pytest.skip("OCR 引擎不可用（未安装 rapidocr 或 OCR_ENABLED=false）")
@@ -1020,7 +1020,7 @@ def test_real_sample_production_assembly_has_no_stub_and_has_ocr():
 @pytest.mark.slow
 def test_real_sample_candidates_only_from_text_pages():
     """止血路径（render_inline=False）：候选与整页路由两路互斥，整书无跨页重复 xref。"""
-    from app.core.parsers.pdf import _extract
+    from chunk_service.parsers.pdf import _extract
 
     res = _extract(
         _SAMPLE_PDF.read_bytes(), scan_dpi=200, with_extractor=True, render_inline=False

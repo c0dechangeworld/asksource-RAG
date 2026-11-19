@@ -9,8 +9,8 @@ from sqlalchemy import pool
 from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import async_engine_from_config
 
-from app.core.config import settings
-from app.models import Base  # 触发所有模型注册，含 metadata
+from common.core.config import settings
+from common.models import Base  # 触发所有模型注册，含 metadata
 
 config = context.config
 

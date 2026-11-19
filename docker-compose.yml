@@ -1,7 +1,21 @@
-# AskSourceRAG 生产编排：db(MySQL) + backend(FastAPI) + frontend(Nginx)
-# 目标机器：2C4G 单机。内存切分：db≈1G / backend≈1G / frontend≈128M，其余留给系统。
+# AskSourceRAG 生产编排：db(MySQL) + backend(api) + chunk-svc + vector-svc + frontend(Nginx)
+# 三个 Python 服务 = 三个镜像：各自一份 requirements 与 Dockerfile，SERVICE_ROLE 固化在镜像里。
+# 依赖归属由构建本身强制（装漏了就 import 期崩），compose 服务名 backend 沿用历史、它就是 api 镜像。
+# 目标机器：2C4G 单机。内存切分：db≈1G / chunk≈1G / backend≈512M / vector≈384M / frontend≈128M。
+# 为什么最大的一份给 chunk：解析峰值（整篇 blocks + 切片草稿并存）是全链路唯一的内存大户。
+# 拆服务的意义就在于此——它 OOM 时只杀自己，API 与已落库的切片都不受牵连。
 # 变量来自同目录 .env（由 .env.example 复制而来）。
 name: asksourcerag
+
+# 三个 Python 服务共用连库与日志环境变量（YAML 合并键）：一个映射里只能有一个 `<<`，
+# 多个锚点写成序列，写两次 `<<:` 后者会覆盖前者（那会默默丢掉 DATABASE_URL）。
+x-db-env: &db-env
+  # 连 db 服务（容器网络内主机名 = db），不要写 localhost
+  DATABASE_URL: mysql+aiomysql://${DB_USER}:${DB_PASSWORD}@db:3306/${DB_NAME:-asksource}
+  DB_ECHO: ${DB_ECHO:-false}
+x-log-env: &log-env
+  LOG_LEVEL: ${LOG_LEVEL:-INFO}
+  LOG_DIR: /app/logs
 
 services:
   # ---------------- 数据库（自建，省钱方案）----------------
@@ -39,20 +53,22 @@ services:
       retries: 10
       start_period: 40s
 
-  # ---------------- 后端 FastAPI ----------------
+  # ---------------- 后端 FastAPI（api 角色：对话 + 后台 CRUD + 鉴权）----------------
+  # 不再跑摄取流水线：解析切分转 chunk-svc、向量化入库转 vector-svc（HTTP 只传 ID）。
+  # 因此解析/OCR 与 Milvus 的环境变量都不再出现在这里——它们搬到了真正需要它们的进程。
+  # 只有本服务的镜像里有 alembic，入口据此跑迁移（8001/8002 不碰表结构）。
   backend:
     build:
       context: ./backend
-      dockerfile: Dockerfile
+      dockerfile: ./api_service/Dockerfile
+    image: asr/api:local
     container_name: asr_backend
     restart: unless-stopped
-    mem_limit: 1g
+    mem_limit: 512m
     environment:
       APP_NAME: ${APP_NAME:-AskSourceRAG}
       DEBUG: ${DEBUG:-false}
-      DB_ECHO: ${DB_ECHO:-false}
-      # 连 db 服务（容器网络内主机名 = db），不要写 localhost
-      DATABASE_URL: mysql+aiomysql://${DB_USER}:${DB_PASSWORD}@db:3306/${DB_NAME:-asksource}
+      <<: [*db-env, *log-env]
       SECRET_KEY: ${SECRET_KEY:?必须在 .env 设置 SECRET_KEY}
       JWT_ALGORITHM: RS256
       JWT_PRIVATE_KEY_PATH: keys/jwt_private.pem
@@ -62,22 +78,18 @@ services:
       # 前后端经 Nginx 同域反代，正常无需跨域白名单；确需直连后端再填
       CORS_ORIGINS: ${CORS_ORIGINS:-[]}
       UVICORN_WORKERS: ${UVICORN_WORKERS:-2}
-      # 日志：级别 + 落盘目录（与下面 ./logs/backend 挂载对应）
-      LOG_LEVEL: ${LOG_LEVEL:-INFO}
-      LOG_DIR: /app/logs
-      # ---- 向量库（Milvus Standalone，独立新服务器）---- 值来自根 .env，http://<内网IP>:19530；留空=向量层未启用
-      MILVUS_URI: ${MILVUS_URI:-}
-      MILVUS_TOKEN: ${MILVUS_TOKEN:-}
-      MILVUS_COLLECTION_PREFIX: ${MILVUS_COLLECTION_PREFIX:-kb_}
-      # ---- 文件存储层 ---- 值来自根 .env；local 落盘目录对应下面 uploads 挂载
+      # ---- 文件存储层 ---- 上传仍在本服务（流式落盘 + 建档），值来自根 .env
       STORAGE_BACKEND: ${STORAGE_BACKEND:-local}
       UPLOAD_DIR: ${UPLOAD_DIR:-/app/data/uploads}
       # ---- 上传防护 ---- 单文件上限(字节，0=不限) + 扩展名白名单(逗号分隔)；值来自根 .env
       UPLOAD_MAX_BYTES: ${UPLOAD_MAX_BYTES:-104857600}
       UPLOAD_ALLOWED_EXTENSIONS: ${UPLOAD_ALLOWED_EXTENSIONS:-pdf,doc,docx,ppt,pptx,xls,xlsx,csv,tsv,txt,md,html,htm,json}
-      # ---- 摄取内存闸门 ---- 大文档阈值与进程内并发上限；mem_limit 1g 下保持并发 1 最稳
-      INGEST_LARGE_FILE_BYTES: ${INGEST_LARGE_FILE_BYTES:-20971520}
-      INGEST_LARGE_CONCURRENCY: ${INGEST_LARGE_CONCURRENCY:-1}
+      # ---- 摄取服务地址 ---- 容器网络内主机名。CHUNK 不配则摄取端点直接报错（静默卡在
+      # pending 比报错难查）；VECTOR 不配则向量维护动作静默跳过（懒建会在写向量时重试）
+      CHUNK_SERVICE_URL: http://chunk-svc:8001
+      VECTOR_SERVICE_URL: http://vector-svc:8002
+      # 服务间共享密钥：两个内部端点只认这个头。不给默认值——多容器下留空等于不设防
+      INTERNAL_API_TOKEN: ${INTERNAL_API_TOKEN:?必须在 .env 设置 INTERNAL_API_TOKEN}
     volumes:
       # 私钥不进镜像，从宿主机只读挂载（部署手册含生成命令）
       - ./backend/keys:/app/keys:ro
@@ -100,6 +112,81 @@ services:
     # ports:
     #   - "127.0.0.1:8000:8000"
 
+  # ---------------- chunk 服务（摄取前半：① 解析 + ② 切分落行）----------------
+  # 全链路唯一的内存大户，所以单独配额、单独重启：它挂了只影响新作业不开工，已落库的
+  # 切片与检索都不受牵连。不读任何密文配置，因此既不挂 keys/ 也不注入 SECRET_KEY/JWT，
+  # 镜像里也没有 cryptography 与 pymilvus（8001，不跑 alembic）。
+  chunk-svc:
+    build:
+      context: ./backend
+      dockerfile: ./chunk_service/Dockerfile
+    image: asr/chunk:local
+    container_name: asr_chunk
+    restart: unless-stopped
+    mem_limit: 1g
+    environment:
+      <<: [*db-env, *log-env]
+      # 解析按 key 取原文件：必须与 backend 挂同一份 uploads，否则统一报“文件不存在”
+      STORAGE_BACKEND: ${STORAGE_BACKEND:-local}
+      UPLOAD_DIR: ${UPLOAD_DIR:-/app/data/uploads}
+      # ---- 本地 OCR ---- 模型常驻 ~300MB 现在只占本服务配额（拆分前它跟 API 挤同一份 1g）
+      OCR_ENABLED: ${OCR_ENABLED:-true}
+      # ---- 切分策略 ---- 只影响切片产出，跟着本服务走
+      SPLIT_MIN_CHUNK_RATIO: ${SPLIT_MIN_CHUNK_RATIO:-0.3}
+      SPLIT_MIN_CHUNK_RATIO_OVERRIDES: '${SPLIT_MIN_CHUNK_RATIO_OVERRIDES:-{"pptx": 0.0}}'
+      # ---- 摄取内存闸门 ---- 信号量是进程级的：本服务保持 1 worker × 1 大文档最稳
+      INGEST_LARGE_FILE_BYTES: ${INGEST_LARGE_FILE_BYTES:-20971520}
+      INGEST_LARGE_CONCURRENCY: ${INGEST_LARGE_CONCURRENCY:-1}
+      # 切完就推下一级；留空则就地置 ready（等价于“只落 MySQL、不写向量”的降级链路）
+      VECTOR_SERVICE_URL: http://vector-svc:8002
+      INTERNAL_API_TOKEN: ${INTERNAL_API_TOKEN:?必须在 .env 设置 INTERNAL_API_TOKEN}
+    volumes:
+      - ./logs/chunk:/app/logs
+      # 与 backend 共享同一份上传目录（读的就是 api 刚落盘的原始文件）
+      - ./data/uploads:/app/data/uploads
+    depends_on:
+      db:
+        condition: service_healthy
+    networks: [appnet]
+    logging: *logrot
+    # 8001 不映射宿主机、不经 Nginx：只接受 compose 内部调用（调用方：backend）
+
+  # ---------------- vector 服务（摄取后半：③ 逐批嵌入 + 写 Milvus）----------------
+  # 同时是 **Milvus 的唯一出口**：api 的懒建 collection、删库/删文档的向量清理都转调它。
+  # 内存需求低（它在等 HTTP 而非持有文档），配额给得小，OOM 概率也小。
+  # 镜像里有 pymilvus（全链路唯一出口）但没有解析族：它只读 MySQL 里已落库的切片正文。
+  # 端口 8002，不跑 alembic（本镜像里没有 alembic）。
+  vector-svc:
+    build:
+      context: ./backend
+      dockerfile: ./vector_service/Dockerfile
+    image: asr/vector:local
+    container_name: asr_vector
+    restart: unless-stopped
+    mem_limit: 384m
+    environment:
+      <<: [*db-env, *log-env]
+      # 必须与 backend 同一个值：嵌入端点的 api_key 是 Fernet 密文存在 system_settings，
+      # 密钥派生自 SECRET_KEY——不一致就是“能连库但解不开密钥”，整条向量链路停摆
+      SECRET_KEY: ${SECRET_KEY:?必须在 .env 设置 SECRET_KEY}
+      # ---- 向量库（Milvus Standalone，独立新服务器）---- http://<内网IP>:19530；留空=未启用
+      MILVUS_URI: ${MILVUS_URI:-}
+      MILVUS_TOKEN: ${MILVUS_TOKEN:-}
+      MILVUS_COLLECTION_PREFIX: ${MILVUS_COLLECTION_PREFIX:-kb_}
+      EMBEDDING_RETRY_MAX_ATTEMPTS: ${EMBEDDING_RETRY_MAX_ATTEMPTS:-3}
+      EMBEDDING_RETRY_BASE_DELAY: ${EMBEDDING_RETRY_BASE_DELAY:-0.5}
+      EMBEDDING_RETRY_MAX_DELAY: ${EMBEDDING_RETRY_MAX_DELAY:-8.0}
+      INTERNAL_API_TOKEN: ${INTERNAL_API_TOKEN:?必须在 .env 设置 INTERNAL_API_TOKEN}
+    volumes:
+      - ./logs/vector:/app/logs
+      # 不挂 uploads：它只读 MySQL 里的切片正文，不碰原始文件（也没解析依赖可碰）
+    depends_on:
+      db:
+        condition: service_healthy
+    networks: [appnet]
+    logging: *logrot
+    # 8002 同上：不映射宿主机，调用方是 backend 与 chunk-svc
+
   # ---------------- 前端 Nginx（静态 + 反代）----------------
   frontend:
     build:
@@ -121,10 +208,10 @@ services:
 
   # ============================================================================
   # 向量库说明（milvus-lite 已下线）
-  # Milvus Standalone 三件套（milvus + etcd + minio）不再与 backend 同机——
-  # 本应用机 2C4G 内存已被 MySQL+backend+nginx 占满，硬塞必 OOM。
+  # Milvus Standalone 三件套（milvus + etcd + minio）不再与本机应用同机——
+  # 本应用机 2C4G 内存已被 MySQL+三个 Python 服务+nginx 占满，硬塞必 OOM。
   # 现形态：专用 2C4G 新服务器独立部署，编排文件见 deploy/milvus-server/docker-compose.yml，
-  # 部署手册见 deploy/README.md 第 11 节。backend 经根 .env 的 MILVUS_URI=http://<内网IP>:19530 连接。
+  # 部署手册见 deploy/README.md 第 11 节。vector-svc 经根 .env 的 MILVUS_URI=http://<内网IP>:19530 连接。
   # ----------------------------------------------------------------------------
 
 networks:

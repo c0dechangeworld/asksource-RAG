@@ -23,13 +23,12 @@ export default defineConfig({
         changeOrigin: true,
       },
       '/api/kb': {
-        target: 'http://127.0.0.1:8000', // kb 知识库（暂与 auth 同应内，chunk 微服务上线后再拆）
+        target: 'http://127.0.0.1:8000', // kb 知识库（摄取只触发不代跑，仍在 api 上）
         changeOrigin: true,
       },
-      // '/api/chunk': {
-      //   target: 'http://127.0.0.1:8001', // chunk 服务（待上线）
-      //   changeOrigin: true,
-      // },
+      // 不要为 chunk(8001) / vector(8002) 加代理：那两个是内部服务，只接受带
+      // X-Internal-Token 的服务间调用，也没开 CORS。浏览器能碰到它们就是配置写错了：
+      // 前端永远只跟 api 说话，摄取进度靠文档 status 轮询（见 routes/knowledge.py）。
     },
   },
 })

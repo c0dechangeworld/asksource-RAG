@@ -1,10 +1,14 @@
 #!/usr/bin/env bash
-# AskSourceRAG 全局一键启动：同时拉起后端(FastAPI)与前端(Vite)
+# AskSourceRAG 全局一键启动：拉起后端三个服务(api/chunk/vector)与前端(Vite)
+# 后端拆三进程是有意为之的：解析 OOM 只能带走 chunk-svc，接口与已落库切片不受牵连（详见
+# backend/common/core/ingest_contract 与 backend/chunk_service/processor 的模块注释）。只想跑一个进程的写法已不再支持。
 # 用法:
-#   ./run.sh            启动两端，Ctrl+C 一并退出
-#   ./run.sh backend    只启动后端
+#   ./run.sh            启动全部，Ctrl+C 一并退出
+#   ./run.sh backend    只启动后端三个服务
 #   ./run.sh frontend   只启动前端
-# 端口可覆盖: BACKEND_PORT=8080 FRONTEND_PORT=3000 ./run.sh
+#   ./run.sh chunk      只启动解析切分服务
+#   ./run.sh vector     只启动向量化入库服务
+# 端口可覆盖: BACKEND_PORT=8080 CHUNK_PORT=8101 VECTOR_PORT=8102 FRONTEND_PORT=3000 ./run.sh
 set -uo pipefail
 
 cd "$(dirname "$0")"
@@ -14,7 +18,11 @@ set -m
 
 # ---------- 单一数据源：端口 ----------
 BACKEND_PORT="${BACKEND_PORT:-8000}"
+CHUNK_PORT="${CHUNK_PORT:-8001}"
+VECTOR_PORT="${VECTOR_PORT:-8002}"
 FRONTEND_PORT="${FRONTEND_PORT:-5173}"
+# 传给 backend/run.sh：它据此补齐“下游地址”（子进程靠环境变量读回）
+export CHUNK_PORT VECTOR_PORT
 
 PIDS=()
 
@@ -70,26 +78,45 @@ start() {  # start <名称> <脚本> [传给脚本的参数...]
 }
 
 TARGET="${1:-all}"
+
+start_api() {
+    free_port "$BACKEND_PORT"
+    start "后端 api    " backend/run.sh "$BACKEND_PORT" api
+}
+start_chunk() {
+    free_port "$CHUNK_PORT"
+    start "chunk 解析切分" backend/run.sh "$CHUNK_PORT" chunk
+}
+start_vector() {
+    free_port "$VECTOR_PORT"
+    start "vector 向量化 " backend/run.sh "$VECTOR_PORT" vector
+}
+start_frontend() {
+    free_port "$FRONTEND_PORT"
+    start "前端 Vite"   frontend/run.sh "$FRONTEND_PORT"
+}
+
 case "$TARGET" in
     backend)
-        free_port "$BACKEND_PORT"
-        start "后端 FastAPI" backend/run.sh "$BACKEND_PORT" ;;
+        start_api; start_chunk; start_vector ;;
+    chunk)
+        start_chunk ;;
+    vector)
+        start_vector ;;
     frontend)
-        free_port "$FRONTEND_PORT"
-        start "前端 Vite"   frontend/run.sh "$FRONTEND_PORT" ;;
+        start_frontend ;;
     all)
-        free_port "$BACKEND_PORT"
-        free_port "$FRONTEND_PORT"
-        start "后端 FastAPI" backend/run.sh "$BACKEND_PORT"
-        start "前端 Vite"   frontend/run.sh "$FRONTEND_PORT" ;;
+        start_api; start_chunk; start_vector; start_frontend ;;
     *)
-        echo "用法: $0 [backend|frontend|all]"; exit 1 ;;
+        echo "用法: $0 [backend|chunk|vector|frontend|all]"; exit 1 ;;
 esac
 
 echo ""
 echo "──────────────────────────────────────────"
-echo "  前端  http://localhost:${FRONTEND_PORT}"
-echo "  后端  http://127.0.0.1:${BACKEND_PORT}/docs"
+echo "  前端      http://localhost:${FRONTEND_PORT}"
+echo "  api       http://127.0.0.1:${BACKEND_PORT}/docs   对话 + CRUD（不跑摄取）"
+echo "  chunk     http://127.0.0.1:${CHUNK_PORT}/docs     解析切分（只接受内部调用）"
+echo "  vector    http://127.0.0.1:${VECTOR_PORT}/docs    向量化入库 + Milvus 唯一出口"
 echo "  联调  前端内 /api/<服务>/* 经 Vite 代理按服务分流（见 vite.config.ts）"
 echo "──────────────────────────────────────────"
 echo "按 Ctrl+C 停止全部服务"

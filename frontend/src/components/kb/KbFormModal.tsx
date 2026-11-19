@@ -1,7 +1,8 @@
 /**
  * 新建知识库弹窗表单。仅负责采集 name/description 并提交创建；
  * 成功后把结果交给父级（关弹窗 + 刷新列表 + Toast），失败则就地展示错误（如 409 同名）。
- * embedding_model 不暴露，走后端默认（唯一且建库后不可变）。
+ * 模型与维度不在此选择——建库时后端固化当时选用的嵌入端点（建库后不可变），
+ * 未登记/未选用端点时创建会 400，detail 就地展示并引导去设置页配置。
  */
 import { useEffect, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
@@ -70,7 +71,7 @@ export default function KbFormModal({ open, onClose, onCreated }: Props) {
   }
 
   const inputCls =
-    'w-full rounded-lg border border-gray-300 bg-white px-3.5 py-2.5 text-sm text-gray-900 placeholder:text-gray-400 focus:border-indigo-500 focus:ring-2 focus:ring-indigo-100 focus:outline-none'
+    'w-full rounded-lg border border-gray-300 bg-white px-3.5 py-2.5 text-sm text-gray-900 placeholder:text-gray-400 focus:border-gray-400 focus:ring-2 focus:ring-gray-100 focus:outline-none'
 
   return (
     <div className="fixed inset-0 z-40 flex items-center justify-center p-4">
@@ -150,7 +151,7 @@ export default function KbFormModal({ open, onClose, onCreated }: Props) {
             <button
               type="submit"
               disabled={submitting}
-              className="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white transition hover:bg-indigo-500 active:scale-[.99] disabled:cursor-not-allowed disabled:opacity-60"
+              className="rounded-lg bg-gray-900 px-4 py-2 text-sm font-medium text-white transition hover:bg-black active:scale-[.99] disabled:cursor-not-allowed disabled:opacity-60"
             >
               {submitting ? '创建中…' : '创建'}
             </button>

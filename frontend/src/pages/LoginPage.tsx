@@ -59,7 +59,7 @@ export default function LoginPage() {
   return (
     <div className="flex min-h-screen bg-gray-50">
       {/* 左侧:品牌展示区,小屏隐藏 */}
-      <div className="hidden w-1/2 flex-col justify-between bg-linear-to-br from-sky-700 via-blue-700 to-indigo-800 p-12 text-white lg:flex">
+      <div className="hidden w-1/2 flex-col justify-between bg-linear-to-br from-gray-900 via-gray-800 to-black p-12 text-white lg:flex">
         <div className="text-xl font-semibold tracking-wide">知源 AskSource</div>
         <div>
           <h2 className="text-4xl leading-tight font-bold">
@@ -67,16 +67,16 @@ export default function LoginPage() {
             <br />
             都成为可用的答案
           </h2>
-          <p className="mt-4 text-lg text-indigo-100">
+          <p className="mt-4 text-lg text-gray-300">
             连接企业知识资产,员工随口一问,即刻获得有据可查的回答。
           </p>
-          <ul className="mt-8 space-y-3 text-sm text-indigo-100">
+          <ul className="mt-8 space-y-3 text-sm text-gray-300">
             <li>✓ 告别翻聊天记录,经验不再随人员流动流失</li>
             <li>✓ 每个答案标注出处,引用原文一键可验证</li>
             <li>✓ 支持私有化部署,核心资料永不出内网</li>
           </ul>
         </div>
-        <div className="text-sm text-indigo-200">© 2026 知源 AskSource</div>
+        <div className="text-sm text-gray-500">© 2026 知源 AskSource</div>
       </div>
 
       {/* 右侧:登录表单 */}
@@ -106,7 +106,7 @@ export default function LoginPage() {
                 placeholder="用户名 / 邮箱 / 手机号"
                 value={username}
                 onChange={(e) => setUsername(e.target.value)}
-                className="w-full rounded-lg border border-gray-300 bg-white px-3.5 py-2.5 text-sm text-gray-900 placeholder:text-gray-400 focus:border-indigo-500 focus:ring-2 focus:ring-indigo-100 focus:outline-none"
+                className="w-full rounded-lg border border-gray-300 bg-white px-3.5 py-2.5 text-sm text-gray-900 placeholder:text-gray-400 focus:border-gray-400 focus:ring-2 focus:ring-gray-100 focus:outline-none"
               />
             </div>
 
@@ -118,7 +118,7 @@ export default function LoginPage() {
                 <button
                   type="button"
                   onClick={() => setForgotHint((v) => !v)}
-                  className="text-sm text-indigo-600 hover:text-indigo-500"
+                  className="text-sm text-gray-600 hover:text-gray-900"
                 >
                   忘记密码?
                 </button>
@@ -131,7 +131,7 @@ export default function LoginPage() {
                   placeholder="请输入密码"
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
-                  className="w-full rounded-lg border border-gray-300 bg-white px-3.5 py-2.5 pr-11 text-sm text-gray-900 placeholder:text-gray-400 focus:border-indigo-500 focus:ring-2 focus:ring-indigo-100 focus:outline-none"
+                  className="w-full rounded-lg border border-gray-300 bg-white px-3.5 py-2.5 pr-11 text-sm text-gray-900 placeholder:text-gray-400 focus:border-gray-400 focus:ring-2 focus:ring-gray-100 focus:outline-none"
                 />
                 {/* 密码可见性切换 */}
                 <button
@@ -164,7 +164,7 @@ export default function LoginPage() {
                 type="checkbox"
                 checked={remember}
                 onChange={(e) => setRemember(e.target.checked)}
-                className="h-4 w-4 rounded border-gray-300 accent-indigo-600"
+                className="h-4 w-4 rounded border-gray-300 accent-gray-900"
               />
               记住我
             </label>
@@ -172,7 +172,7 @@ export default function LoginPage() {
             <button
               type="submit"
               disabled={submitting}
-              className="w-full rounded-lg bg-indigo-600 px-4 py-2.5 text-sm font-medium text-white transition hover:bg-indigo-500 active:scale-[.99] disabled:cursor-not-allowed disabled:opacity-60"
+              className="w-full rounded-lg bg-gray-900 px-4 py-2.5 text-sm font-medium text-white transition hover:bg-black active:scale-[.99] disabled:cursor-not-allowed disabled:opacity-60"
             >
               {submitting ? '登录中…' : '登 录'}
             </button>
@@ -180,7 +180,7 @@ export default function LoginPage() {
 
           <p className="mt-6 text-center text-sm text-gray-500">
             还没有账号?{' '}
-            <Link to="/register" className="font-medium text-indigo-600 hover:text-indigo-500">
+            <Link to="/register" className="font-medium text-gray-900 underline underline-offset-2 hover:text-gray-600">
               去注册
             </Link>
           </p>

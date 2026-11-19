@@ -15,9 +15,9 @@ from pptx.enum.shapes import MSO_SHAPE_TYPE
 from pptx.oxml.ns import qn
 from pptx.util import Inches
 
-from app.core.parsers import get_parser
-from app.core.parsers.pptx import PptxParser, _iter_leaf_shapes
-from app.services.document_processor import (
+from chunk_service.parsers import get_parser
+from chunk_service.parsers.pptx import PptxParser, _iter_leaf_shapes
+from common.core.ingest_contract import (
     BlockKind,
     DocumentSource,
     PaginationKind,
@@ -183,7 +183,7 @@ def test_iter_leaf_shapes_drops_empty_groups():
 # ==================== 与切分器协作：slide 分段 ====================
 def test_blocks_flow_into_heading_aware_splitter():
     """pptx 的 section_path（各页标题）应能让标题感知切分器按页/节切块。"""
-    from app.core.splitters import HeadingAwareSplitter
+    from chunk_service.splitters import HeadingAwareSplitter
 
     prs = Presentation()
     s1 = _blank(prs, "第一章")

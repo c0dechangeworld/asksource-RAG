@@ -15,9 +15,9 @@ from pathlib import Path
 import pytest
 from docx import Document
 
-from app.core.parsers import get_parser
-from app.core.parsers.docx import DocxParser, _to_markdown_table
-from app.services.document_processor import BlockKind, DocumentSource, ParsedDocument
+from chunk_service.parsers import get_parser
+from chunk_service.parsers.docx import DocxParser, _to_markdown_table
+from common.core.ingest_contract import BlockKind, DocumentSource, ParsedDocument
 
 SEP = " > "
 
@@ -169,9 +169,9 @@ def test_get_parser_factory_dispatch():
 
 
 def test_legacy_formats_prompt_conversion():
-    """旧版 ppt/doc/xls → services 侧工厂报 LegacyFormatError，消息含对应新格式指引。"""
-    from app.services.document_processor import LegacyFormatError
-    from app.services.document_processor import get_parser as svc_get_parser
+    """旧版 ppt/doc/xls → 编排侧委托（processor.get_parser）报 LegacyFormatError，消息含对应新格式指引。"""
+    from common.core.ingest_contract import LegacyFormatError
+    from chunk_service.processor import get_parser as svc_get_parser
 
     for legacy, target in (("ppt", "pptx"), ("doc", "docx"), ("xls", "xlsx")):
         with pytest.raises(LegacyFormatError) as ei:

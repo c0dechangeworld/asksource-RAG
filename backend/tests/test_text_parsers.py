@@ -12,7 +12,7 @@ import json as _json
 
 import pytest
 
-from app.core.parsers._util import (
+from chunk_service.parsers._util import (
     clean_heading_text,
     decode_text,
     join_path,
@@ -20,13 +20,13 @@ from app.core.parsers._util import (
     read_text,
     table_blocks_from_grid,
 )
-from app.core.parsers.csv import CsvParser
-from app.core.parsers.html import HtmlParser
-from app.core.parsers.json import JsonParser
-from app.core.parsers.md import MarkdownParser
-from app.core.parsers.txt import TxtParser
-from app.core.splitters import HeadingAwareSplitter
-from app.services.document_processor import (
+from chunk_service.parsers.csv import CsvParser
+from chunk_service.parsers.html import HtmlParser
+from chunk_service.parsers.json import JsonParser
+from chunk_service.parsers.md import MarkdownParser
+from chunk_service.parsers.txt import TxtParser
+from chunk_service.splitters import HeadingAwareSplitter
+from common.core.ingest_contract import (
     BlockKind,
     DocumentSource,
     PaginationKind,

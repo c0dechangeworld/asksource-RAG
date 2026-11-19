@@ -83,7 +83,7 @@ export default function KbShareModal({ open, kb, onClose, onUpdated }: Props) {
               key={opt.value}
               className={`flex cursor-pointer items-start gap-3 rounded-lg border px-3.5 py-3 transition ${
                 selected === opt.value
-                  ? 'border-indigo-500 bg-indigo-50/60 ring-1 ring-indigo-200'
+                  ? 'border-gray-900 bg-gray-50 ring-1 ring-gray-300'
                   : 'border-gray-200 hover:bg-gray-50'
               }`}
             >
@@ -93,7 +93,7 @@ export default function KbShareModal({ open, kb, onClose, onUpdated }: Props) {
                 value={opt.value}
                 checked={selected === opt.value}
                 onChange={() => setSelected(opt.value)}
-                className="mt-0.5 accent-indigo-600"
+                className="mt-0.5 accent-gray-900"
               />
               <span>
                 <span className="block text-sm font-medium text-gray-900">
@@ -118,7 +118,7 @@ export default function KbShareModal({ open, kb, onClose, onUpdated }: Props) {
             type="button"
             onClick={() => void handleSubmit()}
             disabled={submitting || selected === kb.visibility}
-            className="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white transition hover:bg-indigo-500 active:scale-[.99] disabled:cursor-not-allowed disabled:opacity-60"
+            className="rounded-lg bg-gray-900 px-4 py-2 text-sm font-medium text-white transition hover:bg-black active:scale-[.99] disabled:cursor-not-allowed disabled:opacity-60"
           >
             {submitting ? '保存中…' : '保存'}
           </button>

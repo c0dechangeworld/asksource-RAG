@@ -17,13 +17,6 @@ const base = {
   strokeLinejoin: 'round' as const,
 }
 
-const HomeIcon: IconType = (p) => (
-  <svg {...base} {...p}>
-    <path d="m3 9 9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />
-    <polyline points="9 22 9 12 15 12 15 22" />
-  </svg>
-)
-
 const ChatIcon: IconType = (p) => (
   <svg {...base} {...p}>
     <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
@@ -62,12 +55,12 @@ export interface NavItem {
   to: string
   label: string
   icon: IconType
-  /** true 表示"精确匹配才高亮"(如 / 首页)；否则用前缀匹配(/chat 命中 /chat/xxx) */
+  /** true 表示"精确匹配才高亮"；否则用前缀匹配(/kb 命中 /kb/:id) */
   end?: boolean
 }
 
+// 首页即对话（2026-11）：原"首页"项随 HomePage 退役，对话为首项；TopBar Logo 仍指 / 经重定向落在对话
 export const NAV_ITEMS: NavItem[] = [
-  { to: '/', label: '首页', icon: HomeIcon, end: true },
   { to: '/chat', label: '对话', icon: ChatIcon },
   { to: '/kb', label: '知识库', icon: BookIcon },
   { to: '/fav', label: '收藏', icon: StarIcon },

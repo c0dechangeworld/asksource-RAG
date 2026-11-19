@@ -1,7 +1,8 @@
 /**
  * 知识库服务：调用后端 KB 接口 /api/kb/v1/*。
  * 请求与 401 无感续期统一走 @/lib/http；这里只做类型与端点封装。
- * embedding_model 不在此暴露——后端当前仅允许唯一模型且建库后不可变，前端一律走后端默认。
+ * embedding_model 不在此暴露——建库时后端固化当时选用的嵌入端点（模型+实测维度，建库后不可变），
+ * 端点清单的管理在 @/lib/system（仅超管）。
  */
 import { createApiClient } from '@/lib/http'
 
