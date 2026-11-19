@@ -113,11 +113,15 @@ chmod 600 .env
 | `SECRET_KEY` | 非 JWT 随机密钥；**同时是嵌入端点 api_key 的 Fernet 派生密钥** | `python3 -c "import secrets;print(secrets.token_urlsafe(48))"` |
 | `INTERNAL_API_TOKEN` | api↔chunk↔vector 的服务间共享密钥 | `python3 -c "import secrets;print(secrets.token_urlsafe(32))"` |
 
-`SECRET_KEY` 必须在三个 Python 服务间保持一致（compose 已同源注入）：它变了，库里存的嵌入端点密文就解不开，整条向量链路停摆。
+`SECRET_KEY` 必须在 **api 与 vector 两个服务间保持一致**（compose 同源注入）：它变了，库里存的嵌入端点密文就解不开，整条向量链路停摆。
+chunk-svc 刻意**不注入**这个变量，也不挂 `keys/`——它只读文件、只写 MySQL，不碰任何密文；给它塞主密钥等于白扩大泄露面，所以别「顺手补齐」第三份。
+这两个进程启动时还会校验 `SECRET_KEY` 不是代码里那个占位串（`common/core/crypto.ensure_key_configured`），沿用占位值就直接拒起，不会带着弱密钥静默跑。
 
 三个服务地址（`http://chunk-svc:8001` / `http://vector-svc:8002`）**不用手写**——compose 按服务名写死了，容器网络内互达即可；两个内部服务不映射宿主机端口。
 
 `DATABASE_URL` **不用手写**——compose 会用 `DB_USER/DB_PASSWORD/DB_NAME` 自动拼成指向 `db` 服务、走容器内网的地址。
+它是代码里**唯一没有默认值**的配置项（`Settings.database_url`）：占位默认的后果不是起不来，而是带一个假口令静默连上可能真实存在的库。本地开发要在 `backend/.env` 显式写它，漏写会在 import 期报错并指出该改哪儿。
+`backend/.env` 的分工一并记在这里：只有 `DATABASE_URL`、`SECRET_KEY` 两项写真值，其余稳定项一律吃代码默认——`backend/.env.example` 顶部写了这条分层规矩，里面的 knob 全是注释态，取消注释就等于把同一个值维护成两处。
 
 ---
 
@@ -129,8 +133,9 @@ docker compose build           # 首次会拉基础镜像 + 装依赖 + 前端 p
 docker compose up -d           # 后台启动；db 健康后 backend 自动跑 alembic 迁移
 ```
 
-> `build` 会分别为 backend / chunk-svc / vector-svc 各跑一次：三份构建配置完全相同（同一镜像三种角色），
-> 后两次全靠层缓存命中，几秒结束，不必改成手工 tag 复用。
+> `build` 会分别为 backend / chunk-svc / vector-svc 各跑一次，产出**三个不同的镜像**（`asr/api`、`asr/chunk`、`asr/vector`）：
+> 各自只装自己那一份依赖（解析族只在 chunk、pymilvus 只在 vector、argon2/PyJWT 只在 api），所以三份构建配置**不相同**，也不能靠层缓存互相命中。
+> 角色与端口已固化进镜像（`ENV SERVICE_ROLE=`），compose 不再注入 `SERVICE_ROLE`。
 
 查看状态与日志：
 
@@ -283,7 +288,7 @@ sudo ufw enable
 
 | 变量 | 值 | 说明 |
 |---|---|---|
-| `MILVUS_URI` | `http://<新服务器内网IP>:19530` | 留空 = 向量层未启用，所有向量操作 no-op（本地开发默认形态）；**非 http 值会在启动期被配置护栏拒绝** |
+| `MILVUS_URI` | `http://<新服务器内网IP>:19530` | 必带 `http(s)://` 与端口，只写 IP 会在启动期被配置护栏拒绝（vector-svc 起不来）。代码默认 `http://localhost:19530`；本地想跑纯 MySQL 链路就在 `backend/.env` 显式写空值 `MILVUS_URI=`——空 = 向量层未启用、所有向量操作 no-op |
 | `MILVUS_TOKEN` | `user:password` | 仅 server 开启认证后需要；默认不开认证，靠安全组限源 |
 | `MILVUS_COLLECTION_PREFIX` | `kb_` | 不变 |
 

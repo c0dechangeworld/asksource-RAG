@@ -1,8 +1,15 @@
-"""核心配置：通过 pydantic-settings 从环境变量 / .env 读取。"""
+"""核心配置：通过 pydantic-settings 从环境变量 / .env 读取。
+
+默认值的取舍规矩（加字段前先看这条，否则又会长出两处维护同值）：
+- **稳定项给代码默认值**，backend/.env 不写它——写了就是同值重复，改一处忘另一处的开始；
+- **因环境而异 / 含密钥的项**才进 backend/.env（本地）或 compose 注入（部署）；
+- 只有"不存在安全默认"的字段（连库串）才设成必填，让漏配在 import 期当场炸，而不是静默连错库。
+"""
 from functools import lru_cache
 from pathlib import Path
+from typing import Any
 
-from pydantic import field_validator
+from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # backend/ 目录：以代码位置为锚点，兼容从任意工作目录启动
@@ -22,7 +29,10 @@ class Settings(BaseSettings):
     debug: bool = False
 
     # --- 数据库 ---
-    database_url: str = "mysql+aiomysql://root:changeme@localhost:3306/asksource"
+    # 唯一必填项（缺字段时报错文案见 _require_deployment_fields）。原先那个
+    # "root:changeme@localhost" 的占位默认不是兜底而是隐患：漏配 .env 不会起不来，
+    # 而是带着一个假口令去连一个可能真实存在的库，失败点飘到运行期第一条 SQL。
+    database_url: str
     db_echo: bool = False
 
     # --- JWT / 安全 ---
@@ -30,7 +40,10 @@ class Settings(BaseSettings):
     jwt_private_key_path: str = "keys/jwt_private.pem"
     jwt_public_key_path: str = "keys/jwt_public.pem"
     jwt_algorithm: str = "RS256"
-    # 保留：非 JWT 的其他随机密钥用途（如未来的一次性验证码签名）
+    # 保留：非 JWT 的其他随机密钥用途（如未来的一次性验证码签名）；同时是 Fernet 派生密钥
+    # 的来源（common/core/crypto）。刻意**不设成必填**：chunk 服务按设计不注入 SECRET_KEY
+    # （它不读任何密文），字段必填会让那个容器直接起不来。占位串的危害改由
+    # crypto.ensure_key_configured() 在真正用它的那两个进程（api / vector）启动时拒绝。
     secret_key: str = "please-generate-a-random-secret"
     access_token_expire_minutes: int = 15
     refresh_token_expire_days: int = 7
@@ -45,7 +58,7 @@ class Settings(BaseSettings):
     # --- Milvus 向量层（一库一 collection，懒建）---
     # 空字符串 = 向量层未启用，所有向量操作优雅 no-op（本地纯 MySQL 开发可跑）；
     # URI 必为 Milvus Standalone 的 http(s):// 连接串（milvus-lite 已下线，不再支持文件路径）
-    milvus_uri: str = ""
+    milvus_uri: str = "http://localhost:19530"
     milvus_token: str = ""                  # server 认证 "user:password"；未开认证留空即可
     milvus_collection_prefix: str = "kb_"    # collection 名 = 前缀 + kb_id
 
@@ -104,6 +117,21 @@ class Settings(BaseSettings):
     internal_api_token: str = ""
     # 触发类调用是“接收即返回”，正常应在毫秒级；上限给到秒级只是为了拖住发布窗口里的对端
     internal_call_timeout_seconds: float = 10.0
+
+    @model_validator(mode="before")
+    @classmethod
+    def _require_deployment_fields(cls, data: Any) -> Any:
+        """必填项缺失时说人话：该设哪个变量、该改哪个文件。
+
+        pydantic 原生的 "Field required" 不会告诉运维该去哪儿补，而这正是漏配 DATABASE_URL
+        时最常见的现场（compose 插值漏一行、或本地忘了建 backend/.env）。
+        """
+        if isinstance(data, dict) and "database_url" not in {str(k).lower() for k in data}:
+            raise ValueError(
+                "DATABASE_URL 未配置：请设置同名环境变量，或在 backend/.env 补一行"
+                "（本地从 backend/.env.example 复制模板；容器里由 docker-compose.yml 注入）"
+            )
+        return data
 
     @field_validator("log_dir", mode="after")
     @classmethod

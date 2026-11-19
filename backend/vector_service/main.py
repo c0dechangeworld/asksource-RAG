@@ -10,9 +10,13 @@ from __future__ import annotations
 
 from fastapi import FastAPI
 
+from common.core.crypto import ensure_key_configured
 from common.core.service_app import create_service_app
 from common.core.ingest_contract import VECTOR_INTERRUPTED_MSG, VECTOR_IN_FLIGHT
 from vector_service.routes import router
+
+# 装配 embedder 时要解 system_settings 里的 api_key 密文：占位 SECRET_KEY 直接拒起
+ensure_key_configured()
 
 app: FastAPI = create_service_app(
     title="AskSourceRAG vector",

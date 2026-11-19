@@ -10,11 +10,15 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from api_service.routes import api_router
 from common.core.config import settings
+from common.core.crypto import ensure_key_configured
 from common.core.log_config import setup_logging
 
 
 def create_app() -> FastAPI:
     setup_logging()
+    # 本服务要把超管填的 embedding/LLM api_key 加密进 system_settings，
+    # 密钥派生自 SECRET_KEY——占位串状态下"能存能读但换环境就解不开"，比起不来更难查
+    ensure_key_configured()
 
     app = FastAPI(
         title=settings.app_name,
