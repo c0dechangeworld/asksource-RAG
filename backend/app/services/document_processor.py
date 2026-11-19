@@ -7,9 +7,18 @@ parsers/splitters/embedding/vector_indexer）；后半部 DocumentProcessor/inge
 状态机（kb_documents.status，见 models.kb_document.DocStatus）：
     pending → parsing → chunking → embedding → ready
                                     ↘ failed（任一阶段异常）
-四个关键词与状态一一映射：解析=parsing、切分=chunking、向量化=embedding、
-入库=embedding 尾→ready（写入向量库 + 落 kb_chunks 并回填 chunk_count）。
+四个关键词与状态一一映射：解析=parsing、切分=chunking、向量化+入库=embedding、
+收尾=ready。入库不再是独立一段：② 切分完就整批落行（chunk_count 与指纹同批提交），
+③ 每嵌完一批就回填一次 vector_id——行与批就是断点续跑的两个检查点。
 每阶段流转后立即 commit：后台作业的运行态前端轮询可见，崩溃残留也定得住 failed。
+
+断点续跑（为什么重摄不必整篇重来）：
+- 文档带 chunks_fingerprint = v{INGEST_PIPELINE_VERSION}:{file_hash}。一致 → 跳过 ①②，
+  只补 vector_id IS NULL 的那些行；不一致（版本 bump / 换文件 / 首次跑这套代码）→ 整篇重建。
+- 向量层未启用时产物同样是"已落行、未回填"，所以配好 Milvus 后重摄只补向量、不重解析。
+- 检查点只在**瞬时失败**（网络/限流/OOM）上有价值；确定性错误重跑照样失败，只是快一点。
+- 重启留下的在途态（parsing/chunking/embedding）由启动期复位统一打成 failed（见
+  reset_interrupted_ingests），否则 prepare_ingest 会拒绝在途文档、重摄永远 409。
 
 分层约定（与既有 core/services 边界对齐）：
 - 四阶段是**可插拔适配器**（DocumentParser / TextSplitter / Embedder / VectorIndexer），
@@ -19,8 +28,8 @@ parsers/splitters/embedding/vector_indexer）；后半部 DocumentProcessor/inge
   二进制库按路径增量读盘、文本类嗅编码直读 str，整份字节只是"无本地形态"时的兜底；
   大文档另受进程内信号量限并发（见 _memory_gate），因为摄取跑在 API 进程里。
 - 降级契约（与 vector_store 的"优雅 no-op"同源）：MILVUS_URI 未配置 → 向量层未启用，
-  流水线照跑，只跳嵌入与 Milvus 写（切片落 MySQL、vector_id NULL）；向量层启用但
-  DASHSCOPE_API_KEY 缺失 → 装配期显式报错置 failed，静默不写向量是检索质量陷阱。
+  流水线照跑，只跳嵌入与 Milvus 写（切片落 MySQL、vector_id NULL，开向量层后走续跑）；
+  向量层启用但 DASHSCOPE_API_KEY 缺失 → 装配期显式报错置 failed，静默不写向量是检索质量陷阱。
 - 触发：两个入口都复用统一作业入口 ingest_document_pipeline（见文末）——
   上传端点 payload.immediate_index=True 传请求会话同步跑；False 与 ingest 端点走 post-commit 后台
   作业（BackgroundTasks / Celery），届时 ingest_document_pipeline 自开独立会话。
@@ -37,6 +46,7 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 
+from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
@@ -330,6 +340,18 @@ class Embedder(ABC):
         """
         raise NotImplementedError
 
+    async def embed_batches(
+        self, texts: list[str]
+    ) -> AsyncIterator[list[list[float]]]:
+        """逐批产出向量：默认整篇一批，实现可覆盖成真批量流式。
+
+        编排层用它在每批产出后立刻落库——批就是断点续跑的检查点，也是向量侧的内存上限
+        （整篇攒着会撞容器 mem_limit）。默认实现等于"没有中间检查点"：仍正确，只是
+        不省账单也不省内存，所以新接入的 embedder 应尽量覆盖它。
+        """
+        if texts:
+            yield await self.embed(texts)
+
 
 def get_embedder(model: str, *, api_key: str | None = None) -> Embedder:
     """按模型标识（如 dashscope:text-embedding-v3）返回 Embedder。未接入/缺凭据抛 ValueError。
@@ -350,23 +372,43 @@ class VectorIndexer(ABC):
 
     落点：内部组合 app/core/vector_store（insert/delete 原语已备）与 kb_chunks 行写入
     （实现见 app/core/vector_indexer）；此处仅约定语义，编排层不直接触碰 Milvus。
+    写入分两段（persist_chunks / attach_vectors）以对齐检查点；提交始终归编排层。
     """
 
     @abstractmethod
-    async def index(
+    async def persist_chunks(
         self,
         *,
         kb_id: int,
         document_id: int,
         drafts: list[ChunkDraft],
-        vectors: list[list[float]],
+        create_user_id: int,
+        create_by: str,
     ) -> list[int]:
-        """写入向量并落 kb_chunks 行，按 drafts 顺序返回各切片的 vector_id（Milvus 主键）。
+        """② 切分后整批落行（vector_id 保持 NULL），按 drafts 顺序返回 chunk id 列表。
 
         约定：
-        - drafts 与 vectors 等长、按 chunk_index 对齐；写入时 vector_id 回填到对应行。
-        - 幂等：同 document 重处理须先 delete_document 再重建，避免孤儿向量/切片。
-        - 前置：调用方（或本实现）须已 ensure_collection(kb_id, dim)。
+        - 幂等：同 document 先清旧向量与旧行再写，重处理不残留（返回的 id 全为新值）。
+        - 审计归属：create_user_id/create_by 由编排层从所属文档继承（切片没有自己的操作人）。
+          kb_chunks 这两列 NOT NULL 且无默认，漏传不是“审计信息缺失”而是整批 INSERT 崩掉。
+        - 只 flush 不 commit：行与 doc.chunks_fingerprint / chunk_count 必须同批提交。
+        """
+        raise NotImplementedError
+
+    @abstractmethod
+    async def attach_vectors(
+        self,
+        *,
+        kb_id: int,
+        document_id: int,
+        chunk_ids: list[int],
+        vectors: list[list[float]],
+    ) -> None:
+        """写一批向量并回填这批行的 vector_id（批 = 编排层的检查点单位）。
+
+        约定：chunk_ids 与 vectors 等长同序；写向量用 upsert，重放同一批不会留重复实体，
+        因此失败时不必也不应反向清整篇（那一批之外的向量是已经付过账的成果）。
+        前置：本实现自行 ensure_collection（首次用到该库时问一次 server，不是每批一次）。
         """
         raise NotImplementedError
 
@@ -382,6 +424,19 @@ IN_FLIGHT_STATUSES: frozenset[DocStatus] = frozenset(
     {DocStatus.PARSING, DocStatus.CHUNKING, DocStatus.EMBEDDING}
 )
 
+# ==================== 断点续跑：切片产物指纹 ====================
+# 解析/切分的产出语义（版面规则、装箱与碎块护栏、表格分片策略…）一旦变更，已落行的质量
+# 就与新逻辑不可比，必须整篇重做。file_hash 只认文件不认逻辑，所以版本另立一个整数：
+# **改动 app/core/parsers 或 app/core/splitters 的产出语义时，这里 +1**（不 +1 就等于把
+# 质变腌在缓存里：旧行会静默挡住本该发生的全量重摄）。
+INGEST_PIPELINE_VERSION = 1
+
+
+def chunks_fingerprint(file_hash: str) -> str:
+    """切片产物的身份：哪个逻辑版本、就着哪份文件产出的。"""
+    return f"v{INGEST_PIPELINE_VERSION}:{file_hash}"
+
+
 # error_message 列宽 512；异常文本截断入库，防溢出回滚雪上加霜
 _ERROR_MSG_MAX = 512
 
@@ -391,7 +446,7 @@ class DocumentProcessor:
 
     通过依赖注入持有四阶段适配器（便于替换与单测）；持有 AsyncSession 以按 document_id
     定位文档、流转 status / error_message、回填 chunk_count。embedder 为 None 表示
-    向量层未启用（装配侧决定），此时跳过嵌入阶段、切片仅落 MySQL。
+    向量层未启用（装配侧决定），此时跳过嵌入阶段、切片仅落 MySQL（vector_id NULL）。
     """
 
     def __init__(
@@ -417,16 +472,22 @@ class DocumentProcessor:
         self._chunk_size = max(100, int(chunk_size))
         self._chunk_overlap = max(0, min(int(chunk_overlap), self._chunk_size // 2))
         # 测试可在构造后替换这些仓储属性（注入 fake）
-        from app.repositories.kb_repo import KbDocumentRepository, KnowledgeBaseRepository
+        from app.repositories.kb_repo import (
+            KbChunkRepository,
+            KbDocumentRepository,
+            KnowledgeBaseRepository,
+        )
 
         self.docs = KbDocumentRepository(session)
         self.kbs = KnowledgeBaseRepository(session)
+        self.chunks = KbChunkRepository(session)
 
     async def ingest_document(self, *, document_id: int) -> None:
         """端到端处理一篇已上传（status=pending/failed/ready 重做）的文档。
 
-        幂等与并发：处于中间态（别的作业在跑）或文档已删 → 静默跳过；
-        重做时 index 自带"先清后写"，失败由 index 实现自愈清理，本层只负责置 failed。
+        幂等与并发：处于中间态（别的作业在跑）或文档已删 → 静默跳过。
+        重做时 persist_chunks 自带"先清后写"，向量写入靠 upsert 保证重放幂等；
+        上一轮指纹一致的成果不重做（见 _resume_todo），所以 failed 文档重摄只补未向量化的那部分。
         """
         doc = await self.docs.get_by_id(document_id)
         if doc is None:
@@ -437,37 +498,87 @@ class DocumentProcessor:
             return
 
         try:
-            # ① 解析：只把“文件在哪”交给解析器（DocumentSource），由各格式按需选最省内存的
-            # 取法：二进制库按路径增量读盘、文本类嗅编码直读 str；体积上限仍由
-            # settings.upload_max_bytes 在上传侧兜住（量级随部署配置变，注释不写死数字）
-            await self._advance(doc, DocStatus.PARSING)
-            parsed = await self.parser.parse(
-                source=DocumentSource(file_type=doc.file_type, key=doc.file_path)
-            )
+            todo = await self._resume_todo(doc)
+            if todo is None:
+                # ① 解析：只把“文件在哪”交给解析器（DocumentSource），由各格式按需选最省内存的
+                # 取法：二进制库按路径增量读盘、文本类嗅编码直读 str；体积上限仍由
+                # settings.upload_max_bytes 在上传侧兜住（量级随部署配置变，注释不写死数字）
+                await self._advance(doc, DocStatus.PARSING)
+                parsed = await self.parser.parse(
+                    source=DocumentSource(file_type=doc.file_type, key=doc.file_path)
+                )
 
-            # ② 切分（纯函数，无 IO）
-            await self._advance(doc, DocStatus.CHUNKING)
-            drafts = self.splitter.split(
-                parsed, chunk_size=self._chunk_size, chunk_overlap=self._chunk_overlap
-            )
+                # ② 切分（纯函数，无 IO）+ 整批落行：解析与切分的成果从此不再受后段成败牵连
+                # 空切片也走 persist_chunks，以清掉重做前可能残留的旧行/旧向量
+                await self._advance(doc, DocStatus.CHUNKING)
+                drafts = self.splitter.split(
+                    parsed, chunk_size=self._chunk_size, chunk_overlap=self._chunk_overlap
+                )
+                # 切片的审计创建人=文档上传者：kb_documents 这两列同样 NOT NULL，已提交行必有值，
+                # 直接继承即可（切片没有独立的操作人上下文，也不该去猜“当前登录用户”）
+                chunk_ids = await self.indexer.persist_chunks(
+                    kb_id=doc.kb_id,
+                    document_id=doc.id,
+                    drafts=drafts,
+                    create_user_id=doc.create_user_id,
+                    create_by=doc.create_by,
+                )
+                # 行数与指纹同一事务提交：续跑侧拿指纹当“这批行是谁产的”的凭据，两者必须一起成立
+                doc.chunk_count = len(drafts)
+                doc.chunks_fingerprint = chunks_fingerprint(doc.file_hash)
+                await self._session.commit()  # 检查点一：切片已在库里
+                todo = list(zip(chunk_ids, (d.content for d in drafts), strict=True))
+            else:
+                logger.info("摄取续跑：doc=%s 待补向量 %d 片（指纹一致，跳过解析与切分）",
+                            document_id, len(todo))
 
-            # ③ 向量化：向量层未启用（embedder=None）时整段跳过
-            vectors: list[list[float]] = []
-            if drafts and self.embedder is not None:
+            # ③ 向量化 + 逐批入库：向量层未启用（embedder=None）时整段跳过，行保持 vector_id NULL
+            if todo and self.embedder is not None:
                 await self._advance(doc, DocStatus.EMBEDDING)
-                vectors = await self.embedder.embed([d.content for d in drafts])
+                cursor = 0
+                async for vectors in self.embedder.embed_batches(
+                    [content for _, content in todo]
+                ):
+                    ids = [cid for cid, _ in todo[cursor : cursor + len(vectors)]]
+                    await self.indexer.attach_vectors(
+                        kb_id=doc.kb_id, document_id=doc.id, chunk_ids=ids, vectors=vectors
+                    )
+                    cursor += len(vectors)
+                    # 检查点二（批级）：这一批的请求与 vector_id 同时成立，下一轮不再重付
+                    await self._session.commit()
 
-            # ④ 入库 + 回填：空切片也走 index，以清掉重做前可能残留的旧行/旧向量
-            await self.indexer.index(
-                kb_id=doc.kb_id, document_id=doc.id, drafts=drafts, vectors=vectors
-            )
-            doc.chunk_count = len(drafts)
+            if todo and self.embedder is None:
+                logger.warning(
+                    "向量层未启用，切片仅落 MySQL（检索不可用）: kb_id=%s doc_id=%s chunks=%d",
+                    doc.kb_id, document_id, len(todo),
+                )
+
+            # ④ 收尾：上一轮的失败原因在此清空（chunk_count 要么 ② 已写要么续跑侧已补）
             doc.error_message = None
             await self._advance(doc, DocStatus.READY)
-            logger.info("摄取完成：doc=%s chunks=%d", document_id, len(drafts))
+            logger.info("摄取完成：doc=%s chunks=%d", document_id, doc.chunk_count)
         except Exception as exc:  # noqa: BLE001 - 流水线任何异常都归置 failed，绝不穿抛
             logger.exception("摄取失败：doc=%s", document_id)
             await self._mark_failed(doc, exc)
+
+    async def _resume_todo(self, doc: KbDocument) -> list[tuple[int, str]] | None:
+        """可续跑则返回待向量化清单 [(chunk_id, content)]；不可续跑返回 None（走全量重建）。
+
+        判据只看指纹：版本对不上（解析/切分语义改过）或文件对不上 → 旧行不可信。
+        指纹对不上是常态而非异常：首次跑这套代码、版本 bump、历史存量行都走全量重建。
+        chunk_count 顺手从现存行数取回：prepare_ingest 会把它复位成 0，续跑侧不重切分就没人重算它。
+        边界：部分行被外力清走本层无从发现（指纹不带行数，那是要给对账脚本的活）；整批行全无
+        则是下方一句 count==0 护栏能拒住的，宁可重做也别 ready 成"0 行可检索"。
+        """
+        if doc.chunks_fingerprint != chunks_fingerprint(doc.file_hash):
+            return None
+        count = await self.chunks.count_by_document(doc.id)
+        # 非空文档不可能切成 0 行：“指纹在而行全无”只剩这一种 cheap 可见的信号
+        if count == 0 and doc.file_size > 0:
+            logger.warning("续跑作废：doc=%s 指纹在而切片行全无，转全量重建", doc.id)
+            return None
+        doc.chunk_count = count
+        return await self.chunks.unvectorized(doc.id)
 
     async def _advance(self, doc: KbDocument, status: DocStatus) -> None:
         """状态流转独立提交：前端轮询/崩溃现场都能看到中间态。"""
@@ -475,9 +586,22 @@ class DocumentProcessor:
         await self._session.commit()
 
     async def _mark_failed(self, doc: KbDocument, exc: Exception) -> None:
-        """置 failed + 透出给用户的原因；会话已坏时只记日志，不再抱期望写库。"""
+        """置 failed + 透出给用户的原因；先回滚坏会话，再把状态写下去。
+
+        顺序是关键：任一阶段的 SQL 异常（如 kb_chunks 的 1048 NOT NULL 冲突）会把会话打成
+        pending-rollback，此时直接 commit 必抛 PendingRollbackError 且**改动一并作废**——
+        旧写法 rollback 后就收工，结果是 status 与 error_message 双双丢失，文档永久停在最后一次
+        成功提交的在途态（parsing/chunking/embedding），而 prepare_ingest 拒绝在途文档，重摄只能 409。
+        回滚会丢弃未提交的赋值（真 ORM 会把对象整体过期），所以状态必须在回滚**之后**重新赋一次。
+        """
+        reason = str(exc)[:_ERROR_MSG_MAX]
+        try:
+            await self._session.rollback()  # 先清坏态；健康会话上回滚也只是空操作，不伤已提交的中间态
+        except Exception:  # noqa: BLE001 - 连接本身已断，后面写库必然失败，不再抱期望
+            logger.exception("置 failed 前回滚失败（连接已坏）：doc=%s", doc.id)
+            return
         doc.status = DocStatus.FAILED
-        doc.error_message = str(exc)[:_ERROR_MSG_MAX]
+        doc.error_message = reason
         try:
             await self._session.commit()
         except Exception:  # noqa: BLE001
@@ -530,6 +654,34 @@ async def _memory_gate(file_size: int) -> "AsyncIterator[None]":
                 "摄取闸门等待 %.1fs（大文档并发上限=%d）", waited, settings.ingest_large_concurrency
             )
         yield
+
+
+# ==================== 启动期复位 ====================
+# 复位原因要给用户可读的行动指引，而不是堆栈：文档本身没坏，重摄一次即可
+_INTERRUPTED_MSG = "处理被服务重启打断，请重新摄取"
+
+
+async def reset_interrupted_ingests(session: AsyncSession) -> int:
+    """进程启动时把上一代残留的在途文档打成 failed，返回影响行数。
+
+    为什么无条件 bulk update 而不是“对账后再决定”：进程刚起时不可能有**本进程**的在途作业，
+    任何中间态都是崩溃/重启留下的尸体。它们既不会被继续推进，又因 prepare_ingest 拒绝在途
+    文档而把用户重摄的路焊死（永远 409），所以留着比重跑一次贵得多。
+
+    已知代价：多 worker 部署下，重启其中一个 worker 会把**别的 worker 正在跑**的作业也误标
+    failed。这里刻意不区分归属（那要租约/心跳表，当前量级不值）：误标只影响状态展示，作业
+    收尾时自己的 _advance 会把它覆盖回 ready；且没有自动重摄机制，不会因此双跑同一篇文档。
+    """
+    result = await session.execute(
+        update(KbDocument)
+        .where(
+            KbDocument.status.in_(sorted(IN_FLIGHT_STATUSES)),
+            KbDocument.del_flag == 0,
+        )
+        .values(status=DocStatus.FAILED, error_message=_INTERRUPTED_MSG)
+    )
+    await session.commit()
+    return result.rowcount or 0
 
 
 async def ingest_document_pipeline(document_id: int, *, session: AsyncSession | None = None) -> None:

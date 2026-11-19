@@ -61,6 +61,32 @@ class KbDocumentRepository(BaseRepository):
 class KbChunkRepository(BaseRepository):
     model = KbChunk
 
+    async def count_by_document(self, document_id: int) -> int:
+        """文档现存切片行数（断点续跑时用来回填 chunk_count）。"""
+        stmt = (
+            select(func.count())
+            .select_from(KbChunk)
+            .where(KbChunk.document_id == document_id, KbChunk.del_flag == 0)
+        )
+        return int((await self._session.execute(stmt)).one()[0])
+
+    async def unvectorized(self, document_id: int) -> list[tuple[int, str]]:
+        """待向量化清单 (chunk_id, content)，按 chunk_index 升序——续跑只重做这一部分。
+
+        只取两列而非 ORM 实体：续跑时这块可能仍是几万条，载整个对象图的开销没意义。
+        不走 base_select()（它按模型整行构造），故 del_flag 过滤在此手写，规则保持一致。
+        """
+        stmt = (
+            select(KbChunk.id, KbChunk.content)
+            .where(
+                KbChunk.document_id == document_id,
+                KbChunk.del_flag == 0,
+                KbChunk.vector_id.is_(None),
+            )
+            .order_by(KbChunk.chunk_index)
+        )
+        return [(row[0], row[1]) for row in (await self._session.execute(stmt)).all()]
+
     async def soft_delete_by_document(self, document_id: int) -> int:
         """文档删除/覆盖时连带软删其全部切片，返回影响行数。"""
         stmt = (

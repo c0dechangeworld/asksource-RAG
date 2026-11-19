@@ -56,6 +56,12 @@ class KbDocument(Base, PrimaryKeyMixin, TimestampMixin, AuditMixin):
     file_hash: Mapped[str] = mapped_column(
         String(64), index=True, nullable=False, comment="文件 sha256：去重与重传是否需要重处理的判定"
     )
+    # 断点续跑的身份凭据：单存 file_hash 不够——它只认文件不认逻辑，解析/切分一改旧产物就该重做。
+    # 可空即安全默认：NULL = 无产物可复用 = 走全量重建（新建行与历史行都落在这一语义上）。
+    chunks_fingerprint: Mapped[str | None] = mapped_column(
+        String(80), nullable=True,
+        comment="切片产物指纹 v{流水线版本}:{file_hash}；一致则复用已落行，不重新解析切分",
+    )
 
     status: Mapped[str] = mapped_column(
         String(16), server_default=DocStatus.PENDING, nullable=False,
@@ -66,7 +72,7 @@ class KbDocument(Base, PrimaryKeyMixin, TimestampMixin, AuditMixin):
     )
 
     chunk_count: Mapped[int] = mapped_column(
-        Integer, server_default="0", nullable=False, comment="切片总数，处理完成后回填"
+        Integer, server_default="0", nullable=False, comment="切片总数，② 落行时回填"
     )
 
     kb: Mapped["KnowledgeBase"] = relationship(back_populates="documents")  # noqa: F821

@@ -1,7 +1,7 @@
 """Embedding 适配层：模型标识 → Embedder 实现（与 parsers/vector_store 同级的外部能力适配层）。
 
 契约（document_processor.Embedder）：批量文本 → 等长、逐条 dim 维向量；维度不符或调用
-失败抛异常，由编排层置 failed。
+失败抛异常，由编排层置 failed。逐批交出的 embed_batches 是断点续跑的粒度（批=检查点）。
 
 当前唯一实现走 DashScope 的 OpenAI 兼容 /embeddings 端点（httpx 异步，无需额外 SDK）。
 瞬时错误（429/5xx/网络）按指数退避重试，确定性错误快败；重试参数 Settings 驱动。
@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import random
+from collections.abc import AsyncIterator
 
 import httpx
 
@@ -34,8 +35,9 @@ class OpenAICompatEmbedder(Embedder):
     """OpenAI 兼容 /embeddings 客户端（现服务 DashScope 与硅基流动两家）。
 
     分批串行请求：单批 embedding_batch_size 条。瞬时错误（429/5xx/网络）指数退避
-    重试至多 retry_max_attempts 次；重试耗尽或遇确定性错误即抛——不做部分成功语义，
-    流水线重跑时按文档整体重来，契约要求“绝不返回半成品”。
+    重试至多 retry_max_attempts 次；重试耗尽或遇确定性错误即抛。
+    embed() 仍守"绝不返回半成品"（要么全量要么抛）；逐批交出的 embed_batches 让编排层
+    能把已完成批次落库，重跑时不必重付这批的账（也不必重付这批的内存）。
     """
 
     def __init__(
@@ -86,9 +88,21 @@ class OpenAICompatEmbedder(Embedder):
         return self._dim
 
     async def embed(self, texts: list[str]) -> list[list[float]]:
-        if not texts:
-            return []
+        """整篇取回全部向量（无检查点需求的调用方用这个）。"""
         out: list[list[float]] = []
+        async for vectors in self.embed_batches(texts):
+            out.extend(vectors)
+        return out
+
+    async def embed_batches(self, texts: list[str]) -> AsyncIterator[list[list[float]]]:
+        """逐批产出向量：批 = 编排层的检查点，一批失败只作废这一批的请求。
+
+        也是内存契约：整篇向量不在本地攒着——100MB 文档按 chunk_size=800 约 41k 条，
+        list[float] 形态下光向量就过 GB（实测超容器 mem_limit，先 OOM 再谈不上调用失败），
+        流式交出后峰值只剩当前批。
+        """
+        if not texts:
+            return
         async with httpx.AsyncClient(timeout=self._timeout) as client:
             for start in range(0, len(texts), self._batch_size):
                 batch = texts[start : start + self._batch_size]
@@ -97,8 +111,7 @@ class OpenAICompatEmbedder(Embedder):
                     raise EmbeddingError(
                         f"嵌入返回条数不符：请求 {len(batch)} 条，收到 {len(vectors)} 条"
                     )
-                out.extend(vectors)
-        return out
+                yield vectors
 
     async def _embed_batch(self, client: httpx.AsyncClient, batch: list[str]) -> list[list[float]]:
         """发送一批并解析；环内只管“发请求 + 瞬时错误退避”，解析/校验在环外——

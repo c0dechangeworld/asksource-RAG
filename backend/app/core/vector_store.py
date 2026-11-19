@@ -100,19 +100,24 @@ def drop_collection(kb_id: int) -> None:
     logger.info("已删除 collection：%s", name)
 
 
-def insert_vectors(kb_id: int, rows: list[dict]) -> None:
+def upsert_vectors(kb_id: int, rows: list[dict]) -> None:
     """批量写入实体并 flush（保证写后即可检索）。同步阻塞。
+
+    用 upsert 而非 insert：chunk_id 复用 kb_chunks.id（主键非自增），upsert 让“同一批重放”
+    天然幂等——断点续跑时上一轮可能已把这批 id 写进了 Milvus 却没来得及回填 MySQL 的
+    vector_id，重放只会覆盖而不会留下同主键的重复实体（那会在 top-k 里制造近重复）。
+    因此写失败时也不必反向清残留：下一轮重跑同一批自然把它抹平。
 
     rows 由调用方按 schema 构造：{"chunk_id": int, "doc_id": int, "vector": list[float]}
     ——chunk_id 直接复用 kb_chunks.id（主键非自增，见模块 docstring）。
-    未启用向量层或 rows 为空 → no-op；写入失败抛 VectorStoreError（编排层负责清理与置 failed）。
+    未启用向量层或 rows 为空 → no-op；写入失败抛 VectorStoreError（编排层负责置 failed）。
     """
     client = _get_client()
     if client is None or not rows:
         return
     name = collection_name(kb_id)
     try:
-        client.insert(name, rows)
+        client.upsert(name, rows)
         # server 侧显式 flush：Milvus 默认周期性落盘，不 flush 则新向量短时间查不到
         client.flush(name)
     except Exception as exc:

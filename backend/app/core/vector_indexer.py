@@ -1,28 +1,28 @@
 """VectorIndexer 实现：组合 vector_store（Milvus 写删）与 KbChunkRepository（MySQL 落行）。
 
 契约要点（document_processor.VectorIndexer）：
+- 写入分两段，与流水线的检查点一一对齐：persist_chunks（② 切分后落行）、
+  attach_vectors（③ 逐批写向量并回填）；提交归编排层，本层只 flush/写行；
 - 幂等重建：同 document 先清旧向量与旧行，再按 drafts 顺序整批写入；
 - chunk_id 复用 kb_chunks.id（collection schema 主键非自增），故 vector_id 只需回填为自身 id，
-  充当"是否已入库"标志位；
-- 向量层未启用（embedder 缺席 → vectors 空）时仍落 MySQL 行（vector_id NULL），
-  与 vector_store"纯 MySQL 开发链路可跑"的降级契约一致；
-- 写入半途失败自我自愈：清掉本文档残向量与残行后再抛，保证编排层不面对孤儿状态。
+  充当"是否已入库"标志位；回填因此退化成一条 SET vector_id = id；
+- 向量层未启用（embedder 缺席 → 无向量可交）时仅落行（vector_id NULL），
+  与 vector_store"纯 MySQL 开发链路可跑"的降级契约一致；之后配好向量层重摄会走续跑，
+  只补向量不重解析；
+- 单批写向量失败不反向清整篇：upsert 幂等，重跑同一批自然抹平（旧行为是整文档清掉再抛，
+  那会把已付过账的批次一并销毁）。
 
 阻塞式 pymilvus 调用统一经 run_in_threadpool 调度（同 tasks/kb_vector 约定）。
 """
 from __future__ import annotations
 
-import logging
-
-from sqlalchemy import delete
+from sqlalchemy import delete, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.concurrency import run_in_threadpool
 
 from app.core import vector_store
 from app.models.kb_chunk import KbChunk
 from app.services.document_processor import ChunkDraft, VectorIndexer
-
-logger = logging.getLogger(__name__)
 
 
 class MilvusChunkIndexer(VectorIndexer):
@@ -31,18 +31,18 @@ class MilvusChunkIndexer(VectorIndexer):
     def __init__(self, session: AsyncSession, *, dim: int) -> None:
         self._session = session
         self._dim = dim
+        # 本作业内已 ensure 过的库：逐批写向量不该每批多一次 has_collection 往返
+        self._ensured: set[int] = set()
 
-    async def index(
+    async def persist_chunks(
         self,
         *,
         kb_id: int,
         document_id: int,
         drafts: list[ChunkDraft],
-        vectors: list[list[float]],
+        create_user_id: int,
+        create_by: str,
     ) -> list[int]:
-        if vectors and len(vectors) != len(drafts):
-            raise ValueError(f"向量条数({len(vectors)})与切片条数({len(drafts)})不符")
-
         # 幂等前置：旧向量 + 旧行整体清掉（重处理不残留）
         await self.delete_document(kb_id=kb_id, document_id=document_id)
 
@@ -62,35 +62,43 @@ class MilvusChunkIndexer(VectorIndexer):
                 is_continuation=d.is_continuation,  # 表格/超长续片标记，引用拼装缝合用
                 page_start=d.page_start,
                 page_end=d.page_end,
+                # 审计列非空且无默认：不填不是“信息缺失”而是整批 INSERT 撞 1048（create_user_id
+                # cannot be null）——而失败发生在 flush，会话随之被打坏，连文档状态都落不下去
+                create_user_id=create_user_id,
+                create_by=create_by,
             )
             for d in drafts
         ]
         self._session.add_all(rows)
-        await self._session.flush()  # 拿自增 id 作为 Milvus 主键
-
-        if not vectors:  # 向量层未启用：只落行，vector_id 保持 NULL
-            logger.warning(
-                "向量层未启用，切片仅落 MySQL（检索不可用）: kb_id=%s doc_id=%s chunks=%d",
-                kb_id, document_id, len(rows),
-            )
-            return [r.id for r in rows]
-
-        await run_in_threadpool(vector_store.ensure_collection, kb_id, self._dim)
-        data = [
-            {"chunk_id": r.id, "doc_id": document_id, "vector": vec}
-            for r, vec in zip(rows, vectors, strict=True)
-        ]
-        try:
-            await run_in_threadpool(vector_store.insert_vectors, kb_id, data)
-        except Exception:
-            # 部分写入不可知：整文档清掉再抛，编排层只需置 failed
-            await self.delete_document(kb_id=kb_id, document_id=document_id)
-            raise
-
-        for r in rows:
-            r.vector_id = r.id  # 主键复用契约：vector_id == chunk_id，标志位语义
-        await self._session.flush()
+        await self._session.flush()  # 拿自增 id 作为 Milvus 主键（vector_id 由后续批回填）
         return [r.id for r in rows]
+
+    async def attach_vectors(
+        self,
+        *,
+        kb_id: int,
+        document_id: int,
+        chunk_ids: list[int],
+        vectors: list[list[float]],
+    ) -> None:
+        if len(chunk_ids) != len(vectors):
+            raise ValueError(f"向量条数({len(vectors)})与切片条数({len(chunk_ids)})不符")
+        if not chunk_ids:
+            return
+
+        if kb_id not in self._ensured:
+            await run_in_threadpool(vector_store.ensure_collection, kb_id, self._dim)
+            self._ensured.add(kb_id)
+        data = [
+            {"chunk_id": cid, "doc_id": document_id, "vector": vec}
+            for cid, vec in zip(chunk_ids, vectors, strict=True)
+        ]
+        # 失败直接向上抛：不整篇清旧，因为这一批之外的向量是已经付过账的检查点
+        await run_in_threadpool(vector_store.upsert_vectors, kb_id, data)
+
+        # 主键复用契约（vector_id == chunk_id）让回填退化成一条语句，不必逐行 CASE
+        stmt = update(KbChunk).where(KbChunk.id.in_(chunk_ids)).values(vector_id=KbChunk.id)
+        await self._session.execute(stmt)
 
     async def delete_document(self, *, kb_id: int, document_id: int) -> None:
         """按文档清向量 + 硬删切片行（重处理前置动作，缺失即静默）。
