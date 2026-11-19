@@ -10,7 +10,8 @@
   靠后批次失败时之前批次的提交不回退。
 - reset_interrupted_ingests：启动期只复位**本服务自己那段**的在途态（不让 prepare_ingest 恒 409）。
 - 作业入口装配：两个服务各自装配自己那一半，装配失败也得落在文档上让用户看见。
-- DashScopeEmbedder：分批、按 index 恢复顺序、条数/维度校验、HTTP 错误透出。
+- DashScopeEmbedder：分批、按 index 恢复顺序、条数/维度校验、HTTP 错误透出；
+  并发窗口（默认串行=现行为；K>1 时并行发、按批次顺序交付）与进程级在飞闸门。
   （provider 注册表与 get_embedder 已退役：端点驱动的构造与装配测试见 test_system_settings）
 - vector_store.upsert_vectors/delete_by_doc：payload 形状、flush、过滤串、未启用 no-op。
 - MilvusVectorIndexer：vector_id 回填=chunk_id、upsert 失败不反向清整篇、只清向量不动行。
@@ -1090,6 +1091,171 @@ def test_retry_disabled_single_attempt(monkeypatch):
         asyncio.run(emb.embed(["a"]))
     assert post.await_count == 1
 
+
+
+# ---- 并发窗口与在飞闸门 ----
+def _window_probe(delay_of: Callable[[str], float], value_of: Callable[[str], float]):
+    """造一个记录用的 post 替身：发出顺序、同时在飞峰值，都落进 state。
+
+    delay_of 按批次首条文本给不同耗时（用来把"完成顺序"和"交付顺序"分开看）；
+    value_of 决定该批向量的首个分量，当作批次指纹——交付序列读它就知有没有乱序。
+    """
+    state: dict = {"sent": [], "peak": 0, "inflight": 0}
+
+    async def _post(url, headers=None, json=None, **_):
+        batch = list(json["input"])
+        state["inflight"] += 1
+        state["peak"] = max(state["peak"], state["inflight"])
+        state["sent"].append(batch[0])
+        await asyncio.sleep(delay_of(batch[0]))
+        state["inflight"] -= 1
+        v = value_of(batch[0])
+        return httpx.Response(
+            200,
+            request=httpx.Request("POST", "https://x/embeddings"),
+            json={"data": [{"index": i, "embedding": [v, 0.0]} for i in range(len(batch))]},
+        )
+
+    return _post, state
+
+
+def test_embed_concurrency_defaults_to_serial(monkeypatch):
+    """不传 concurrency 就必须还是一问一答：这条是"默认值等于现行为"的守门用例。
+
+    值得单独钉：并发是把双刃剑（上游按 Key 计配额），默认值一旦被谁"顺手"调大，
+    上面那条 posts 顺序断言未必发现，但这里的在飞峰值会立刻 >1。
+    """
+    post, state = _window_probe(lambda t: 0.01, lambda t: 0.0)
+    monkeypatch.setattr(httpx.AsyncClient, "post", AsyncMock(side_effect=post))
+    out = asyncio.run(_make_embedder(batch_size=2).embed(list("abcdefgh")))
+
+    assert state["sent"] == ["a", "c", "e", "g"]  # 逐批发出，没有提前抢跑
+    assert state["peak"] == 1                     # 串行：任何时刻只有一个在飞
+    assert len(out) == 8
+
+
+def test_embed_concurrency_parallels_but_delivers_in_order(monkeypatch):
+    """K=4 且第 0 批最慢：四批一起发出（峰值 4），交付仍须第 0 批最先。
+
+    交付顺序是 processor 的 cursor 配 chunk_id 的依据，也是"逐批 commit 当检查点"的
+    前提；这里用批次指纹把"完成顺序"与"交付顺序"的分离钉死，防日后有人图省事改成
+    as_completed 直接 yield。
+    """
+    post, state = _window_probe(
+        lambda t: 0.05 if t == "a" else 0.001,
+        lambda t: 0.0 if t == "a" else 1.0,
+    )
+    monkeypatch.setattr(httpx.AsyncClient, "post", AsyncMock(side_effect=post))
+    emb = _make_embedder(batch_size=2, concurrency=4)
+    out = asyncio.run(emb.embed(list("abcdefgh")))
+
+    assert state["peak"] == 4                                  # 并行确实拉到了 K
+    assert [v[0] for v in out] == [0.0] * 2 + [1.0] * 6        # 最慢那批仍排在最前
+    assert state["sent"] == ["a", "c", "e", "g"]
+
+
+def test_embed_window_cancels_undelivered_batches(monkeypatch):
+    """中途有批失败：窗口里还没交付的必须取消，窗口外的根本不该发出。
+
+    不取消的代价是双份的——配额照扣（钱）、且解释器退出时刷"Task was destroyed but
+    it is pending"；这条同时兜住两个。
+    """
+    post, state = _window_probe(lambda t: 0.01, lambda t: 0.0)
+    boom = httpx.Response(500, request=httpx.Request("POST", "https://x/embeddings"), text="e")
+
+    async def _post(url, headers=None, json=None, **_):
+        if list(json["input"])[0] == "c":
+            return boom
+        return await post(url, headers=headers, json=json)
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", AsyncMock(side_effect=_post))
+    emb = _make_embedder(
+        batch_size=1, concurrency=3, retry_max_attempts=1, max_inflight=0
+    )
+
+    async def drive() -> tuple[list[list[list[float]]], str, int]:
+        got: list[list[list[float]]] = []
+        err = ""
+        try:
+            async for vectors in emb.embed_batches(list("abcdefgh")):
+                got.append(vectors)
+        except EmbeddingError as exc:
+            err = str(exc)
+        await asyncio.sleep(0.05)  # 给取消一点落地时间
+        pending = [
+            t for t in asyncio.all_tasks() if t is not asyncio.current_task() and not t.done()
+        ]
+        return got, err, len(pending)
+
+    got, err, pending = asyncio.run(drive())
+
+    assert "HTTP 500" in err
+    assert len(got) == 2            # a、b 已交付（编排层已 commit），c 起作废
+    assert pending == 0             # 没留后台任务继续打上游
+    assert "f" not in state["sent"]  # 窗口之外的批次压根没发
+
+
+def test_max_inflight_caps_requests_across_documents(monkeypatch):
+    """闸门是 loop 级的：两个 embedder（模拟两个文档并发摄取）合计在飞不超容量。
+
+    单文档 K 只管自己占多少槽，配额按 API Key 计——这条钉的是"文档数 × K"不会失控。
+    每个用例各起一个 asyncio.run：闸门按 loop 存，容量必须互不串味。
+    """
+    post, state = _window_probe(lambda t: 0.01, lambda t: 0.0)
+    monkeypatch.setattr(httpx.AsyncClient, "post", AsyncMock(side_effect=post))
+    a = _make_embedder(batch_size=1, concurrency=4, max_inflight=2)
+    b = _make_embedder(batch_size=1, concurrency=4, max_inflight=2)
+
+    async def drive():
+        return await asyncio.gather(a.embed(list("abcd")), b.embed(list("efgh")))
+
+    asyncio.run(drive())
+
+    assert state["peak"] == 2   # 两边各想开 4，闸门把总量压到 2
+    assert len(state["sent"]) == 8
+
+
+def test_max_inflight_zero_disables_gate(monkeypatch):
+    """max_inflight=0（含非法负数）= 明确关掉闸门，退回 K × 文档数自由竞争。
+
+    关闸必须是显式表达出来的，所以用 0 而不是"设一个很大很大的数"。
+    """
+    post, state = _window_probe(lambda t: 0.01, lambda t: 0.0)
+    monkeypatch.setattr(httpx.AsyncClient, "post", AsyncMock(side_effect=post))
+    a = _make_embedder(batch_size=1, concurrency=4, max_inflight=0)
+    b = _make_embedder(batch_size=1, concurrency=4, max_inflight=-1)
+
+    async def drive():
+        return await asyncio.gather(a.embed(list("abcd")), b.embed(list("efgh")))
+
+    asyncio.run(drive())
+
+    assert state["peak"] == 8
+
+
+def test_gate_limit_is_whatever_this_loop_saw_first(monkeypatch, caplog):
+    """同 loop 内出现第二个容量：沿用首次的并告警一次，不静默换信号量。
+
+    换信号量会让已在飞的请求从总账里消失（闸门瞬间失效），所以宁可沿用旧值也要说清楚。
+    生产上一进程一 loop、只配一个值，走不到这条；走到的是"测试想换容量"，
+    正确解法是每条用例各起一个 loop（见上一条用例的注释）。
+    """
+    post, state = _window_probe(lambda t: 0.01, lambda t: 0.0)
+    monkeypatch.setattr(httpx.AsyncClient, "post", AsyncMock(side_effect=post))
+    small = _make_embedder(batch_size=1, concurrency=4, max_inflight=3)
+    large = _make_embedder(batch_size=1, concurrency=4, max_inflight=99)
+
+    async def drive():
+        await small.embed(["a"])            # 先占下本 loop 的首次建闸
+        await asyncio.gather(
+            small.embed(list("bcde")), large.embed(list("fgh"))
+        )
+
+    with caplog.at_level("WARNING", logger="vector_service.embedding"):
+        asyncio.run(drive())
+
+    assert state["peak"] == 3
+    assert caplog.text.count("EMBEDDING_MAX_INFLIGHT") == 1   # 告警一次，不逐请求刷
 
 # ==================== vector_store 原语 ====================
 class FakeMilvusClient:

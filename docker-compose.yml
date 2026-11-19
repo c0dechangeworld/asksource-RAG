@@ -176,6 +176,11 @@ services:
       EMBEDDING_RETRY_MAX_ATTEMPTS: ${EMBEDDING_RETRY_MAX_ATTEMPTS:-3}
       EMBEDDING_RETRY_BASE_DELAY: ${EMBEDDING_RETRY_BASE_DELAY:-0.5}
       EMBEDDING_RETRY_MAX_DELAY: ${EMBEDDING_RETRY_MAX_DELAY:-8.0}
+      # 并发调优：不列上这两行，根 .env 里写了也不会透进来（compose 不转发未声明的变量），
+      # 生产侧调了也不生效。默认值写在这里是与 Settings 的一处重复（代价），但数值型字段
+      # 不能像 MILVUS_URI 那样用 :-（空串）——空值会让 pydantic 解 int 直接起不来。
+      EMBEDDING_CONCURRENCY: ${EMBEDDING_CONCURRENCY:-1}      # 单文档并行批数；1=串行
+      EMBEDDING_MAX_INFLIGHT: ${EMBEDDING_MAX_INFLIGHT:-10}   # 本进程所有文档合计在飞上限；0=不设闸
       INTERNAL_API_TOKEN: ${INTERNAL_API_TOKEN:?必须在 .env 设置 INTERNAL_API_TOKEN}
     volumes:
       - ./logs/vector:/app/logs

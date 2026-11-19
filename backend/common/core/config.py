@@ -75,6 +75,15 @@ class Settings(BaseSettings):
     embedding_retry_max_attempts: int = 3    # 含首次调用；1=关闭重试
     embedding_retry_base_delay: float = 0.5  # 退避上限序列 = base * 2^n（配合 full jitter）
     embedding_retry_max_delay: float = 8.0   # 单次等待封顶（秒）；也封顶上游过大的 Retry-After
+    # 单文档内同时 in-flight 的批量请求数：1=串行（一问一答，即历史行为）。>1 走 embedding.py
+    # 里长度为 K 的有序窗口——并行发请求，仍按批次顺序交出向量，processor 的检查点/断点续跑契约不变。
+    embedding_concurrency: int = 1
+    # 进程内**所有文档合计**的 in-flight 请求闸门；0=不设闸（退回“在飞文档数 × K”自由竞争）。
+    # 为什么单独立一项：vector 服务是每文档一个 background task，文档之间本来没有并发上限，而上游
+    # 配额按 API Key 计——把上面的 K 调大就是 文档数×K 一起打进去，429 从偶发变必撞，退避吃光收益。
+    # 信号量按 event loop 各存一份，即每个 uvicorn worker 一份：UVICORN_WORKERS=n 时实际上限≈n×此值。
+    # 默认值是“别把限流窗口打穿”的保守量，不是按某家实测配额推的，按自己端点档位调。
+    embedding_max_inflight: int = 10
 
     # --- 本地 OCR（PDF 混合页内容图分级漏斗的第一级：全量提取文字 + 为 VLM 计数门控）---
     # rapidocr 未安装时自动降级为无 OCR（内容图退回占位块），见 chunk_service/ocr.get_ocr；

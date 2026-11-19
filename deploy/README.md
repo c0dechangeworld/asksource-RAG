@@ -255,6 +255,7 @@ sudo ufw enable
 
 - **chunk-svc 触顶/被 OOM kill 是设计内的失败面**：它杀自己，接口与已落库切片不受影响。先看 `docker compose logs chunk-svc` 里是哪篇文档，把 `.env` 的 `INGEST_LARGE_CONCURRENCY` 保持 1，必要时调低 `UPLOAD_MAX_BYTES` 或置 `OCR_ENABLED=false`（模型常驻 ~300MB）。
 - backend 常触顶则把 `.env` 的 `UVICORN_WORKERS` 降为 1 后重建后端。
+- **大文档摄取慢，慢在等上游 embedding 往返，不在本机 CPU**。想提速先确认嵌入端点的配额档位，再调根 `.env` 的两个旋钮（只对 vector-svc 生效）：`EMBEDDING_CONCURRENCY` 是单文档并行批数（默认 1=串行）、`EMBEDDING_MAX_INFLIGHT` 是本进程所有文档合计的在飞上限（默认 10，0=不设闸）。**只调大前者不管用也不安全**：多文档并发摄取下它等于把 文档数×K 一起打进限流窗口，429 从偶发变必撞，退避反而更慢；`UVICORN_WORKERS=n` 时实际上限是 n×`MAX_INFLIGHT`（信号量按进程存）。改完 `docker compose up -d --force-recreate vector-svc`。
 - 文档停在 `chunked` 不是故障：那是 chunk→vector 交接后的稳定停点（唤醒丢了）。用户重摄一次即可，指纹一致时**只补向量、不重解析**。
 - 日志目录 `./logs/{backend,chunk,vector}` 由 Docker 首建新目录时为 root 所有，容器内非 root 写不进去——应用会自动降级为仅 stdout（`docker logs` 仍完整），要落盘就预建并 `chown -R 10001:10000 logs/`。
 
