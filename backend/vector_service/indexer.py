@@ -45,9 +45,7 @@ class MilvusVectorIndexer(VectorIndexer):
         if not chunk_ids:
             return
 
-        if kb_id not in self._ensured:
-            await run_in_threadpool(vector_store.ensure_collection, kb_id, self._dim)
-            self._ensured.add(kb_id)
+        await self.ensure_ready(kb_id=kb_id)
         data = [
             {"chunk_id": cid, "doc_id": document_id, "vector": vec}
             for cid, vec in zip(chunk_ids, vectors, strict=True)
@@ -58,6 +56,18 @@ class MilvusVectorIndexer(VectorIndexer):
         # 主键复用契约（vector_id == chunk_id）让回填退化成一条语句，不必逐行 CASE
         stmt = update(KbChunk).where(KbChunk.id.in_(chunk_ids)).values(vector_id=KbChunk.id)
         await self._session.execute(stmt)
+
+    async def ensure_ready(self, *, kb_id: int) -> None:
+        """把 collection 备好，并借此确认 Milvus 现在连得上（一作业一次，attach 复用结果）。
+
+        幂等靠 self._ensured：探针问过一遍，首批 attach 就不再重复 has_collection 往返，
+        所以正常路径下这个探针**不多花一次 RPC**——它只是把原本第一次 attach 里的那次
+        确认提前到了掏 embedding 钱包之前。
+        """
+        if kb_id in self._ensured:
+            return
+        await run_in_threadpool(vector_store.ensure_collection, kb_id, self._dim)
+        self._ensured.add(kb_id)
 
     async def delete_vectors(self, *, kb_id: int, document_id: int) -> None:
         """按 doc_id 标量清该文档的向量（只删向量，不动 MySQL 行）。缺失即静默。

@@ -340,6 +340,19 @@ class VectorIndexer(ABC):
         """
         raise NotImplementedError
 
+    async def ensure_ready(self, *, kb_id: int) -> None:
+        """开嵌之前的可用性探针：确认向量层现在写得进去（并顺手把 collection 备好）。
+
+        为什么单列一个方法，而不是等第一批 attach 去发现：attach 排在 embed **之后**，
+        等它报错时这一批 embedding 的钱已经付掉了。向量层整个不可用（挂了 / URI 配错 /
+        建库失败）时，代价是"每篇文档各白嵌一批"，而且用户每点一次重摄再白付一批——
+        在开始花钱之前先问一句，这笔就归零。
+
+        默认 no-op 是有意的：正确性从来不依赖它（attach_vectors 自带 ensure 前置），
+        少实现一次只是退回"第一批发现在花钱"的原状，不会写坏数据。真正的探针在
+        vector_service/indexer.py 的 Milvus 实现里。
+        """
+
     @abstractmethod
     async def delete_vectors(self, *, kb_id: int, document_id: int) -> None:
         """按 doc_id 标量清理该文档向量（重切后清孤儿 / 删文档）。缺失即静默。

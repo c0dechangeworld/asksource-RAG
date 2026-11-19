@@ -5,7 +5,8 @@
   （行+行数+指纹+停点同一事务）后才触发对端；触发时的 purge 语义（重切=True、复用=False）；
   没配下游时就地 ready；触发失败 → failed 但 ② 的成果不回收；在途/已删幂等跳过；审计继承。
 - VectorProcessor（vector 服务）：逐批 attach→commit 的检查点二；purge_vectors 先清孤儿向量；
-  指纹不符 → 报错不白嵌；embedder=None 与待嵌为空都不进 embedding 态；EMBEDDING 在途跳过。
+  指纹不符 → 报错不白嵌；embedder=None 与待嵌为空都不进 embedding 态；EMBEDDING 在途跳过；
+  开嵌前先探一次向量层（连不上就停在付钱之前，且不重复花 RPC）。
 - 两者的共同铁律：阶段异常把会话打断（pending-rollback）时也必须先回滚再把 failed 写下去；
   靠后批次失败时之前批次的提交不回退。
 - reset_interrupted_ingests：启动期只复位**本服务自己那段**的在途态（不让 prepare_ingest 恒 409）。
@@ -14,7 +15,8 @@
   并发窗口（默认串行=现行为；K>1 时并行发、按批次顺序交付）与进程级在飞闸门。
   （provider 注册表与 get_embedder 已退役：端点驱动的构造与装配测试见 test_system_settings）
 - vector_store.upsert_vectors/delete_by_doc：payload 形状、flush、过滤串、未启用 no-op。
-- MilvusVectorIndexer：vector_id 回填=chunk_id、upsert 失败不反向清整篇、只清向量不动行。
+- MilvusVectorIndexer：vector_id 回填=chunk_id、upsert 失败不反向清整篇、只清向量不动行、
+  每个库只 ensure 一次（探针问过之后 attach 直接复用）。
 
 跳服务的触发与内部鉴权不在本文件：见 tests/test_ingest_services.py。
 约定同既有测试：不用 pytest-asyncio，asyncio.run 驱动。
@@ -745,6 +747,144 @@ def test_vector_missing_doc_noop():
     assert seen == []
 
 
+# ==================== 开嵌前的向量层探针 ====================
+class ProbingIndexer(RecordingIndexer):
+    """在 RecordingIndexer 上多记一笔探针：向量层是在花钱之前问的，问了几次要看得到。"""
+
+    def __init__(self, *, exc: Exception | None = None, events: list[str] | None = None) -> None:
+        super().__init__(events=events)
+        self._ensure_exc = exc
+        self.ensure_calls: list[int] = []
+
+    async def ensure_ready(self, *, kb_id: int) -> None:
+        self.ensure_calls.append(kb_id)
+        self.events.append("ensure")
+        if self._ensure_exc:
+            raise self._ensure_exc
+
+
+def test_probe_stops_before_paying_for_embeddings():
+    """Milvus 整个连不上：开嵌前就停，一轮 embedding 都不该付。
+
+    attach 排在 embed 之后，等它报错这一批的钱已经花掉了；而“向量层不可用”又是最常见的
+    一种失败（挂了 / URI 配错 / 建库失败）。不探针的代价是每篇白嵌一批、用户每点一次重摄
+    再白付一批，探一下就归零——所以“没付钱”本身就是本用例的主断言。
+    """
+    doc = _ready_doc()
+    emb = FakeEmbedder(batch_size=1)
+    idx = ProbingIndexer(exc=RuntimeError("connection refused"))
+    p, seen = build_vector_processor(
+        doc, embedder=emb, indexer=idx, chunks=FakeChunkRepo(todo=[(11, "a"), (13, "c")]),
+    )
+
+    asyncio.run(p.run(document_id=1))
+
+    assert emb.texts == [] and idx.attach_calls == []  # 没付钱，也没写向量
+    assert seen == ["failed"]                          # 连 embedding 态都没进
+    assert doc.status == DocStatus.FAILED
+    assert "向量层不可用" in (doc.error_message or "")
+    assert "本轮未付任何 embedding" in (doc.error_message or "")
+    assert "connection refused" in (doc.error_message or "")  # 原始原因不能被文案吃掉
+
+
+def test_probe_runs_once_per_job_and_first_attach_reuses_it(monkeypatch):
+    """探针只是把首批 attach 里那次确认提前，不是多加一次 RPC：2 批作业只 ensure 一次。"""
+    doc = _ready_doc()
+    calls: list[str] = []
+    monkeypatch.setattr(
+        vector_store, "ensure_collection", lambda kb, dim: calls.append(f"ensure:{kb}:{dim}")
+    )
+    monkeypatch.setattr(
+        vector_store, "upsert_vectors", lambda kb, rows: calls.append(f"upsert:{kb}")
+    )
+    session = AsyncMock()
+    p = VectorProcessor(
+        session,
+        embedder=FakeEmbedder(batch_size=1),
+        indexer=MilvusVectorIndexer(session, dim=4),
+    )
+    p.docs = SimpleNamespace(get_by_id=AsyncMock(return_value=doc))
+    p.chunks = FakeChunkRepo(todo=[(11, "a"), (13, "c")])
+
+    asyncio.run(p.run(document_id=1))
+
+    assert calls == ["ensure:9:4", "upsert:9", "upsert:9"]
+
+
+def test_no_probe_when_nothing_left_to_embed():
+    """没有欠账、也没要清孤儿就不该被向量层拦住：Milvus 挂着时“什么都不用做”的作业照样能收尾 ready。
+
+    探针插在 `if not todo` 之后（而不是 try 开头）就是为了这条；换到前面去，纯续跑收尾
+    也会被误杀成 failed。
+    """
+    doc = _ready_doc()
+    idx = ProbingIndexer(exc=RuntimeError("connection refused"))
+    p, seen = build_vector_processor(
+        doc, embedder=FakeEmbedder(), indexer=idx, chunks=FakeChunkRepo(todo=[]),
+    )
+
+    asyncio.run(p.run(document_id=1))
+
+    assert idx.ensure_calls == [] and seen == ["ready"]
+    assert doc.status == DocStatus.READY
+
+
+def test_no_probe_when_vector_layer_disabled():
+    """embedder=None（MILVUS_URI 空）走降级分支，压根不碰向量层，探针也就该跟着跳过。"""
+    doc = _ready_doc()
+    idx = ProbingIndexer(exc=RuntimeError("connection refused"))
+    p, seen = build_vector_processor(
+        doc, embedder=None, indexer=idx, chunks=FakeChunkRepo(todo=[(11, "a")]),
+    )
+
+    asyncio.run(p.run(document_id=1))
+
+    assert idx.ensure_calls == [] and idx.attach_calls == []
+    assert seen == ["ready"] and doc.status == DocStatus.READY
+
+
+def test_probe_also_guards_the_purge_delete():
+    """重摄（purge）时探针也得挡在清孤儿之前：否则抛的是 delete_by_doc 里的原始 grpc 错。
+
+    这条钉的是顺序而不是“有没有报错”：`delete_by_doc` 的 has_collection 也写在 try 外，
+    Milvus 整个不可用时它同样炸得出来，只是落在 error_message 里是一串没有主语的技术噪声。
+    """
+    doc = _ready_doc(status=DocStatus.FAILED)
+    events: list[str] = []
+    idx = ProbingIndexer(exc=RuntimeError("connection refused"), events=events)
+    p, seen = build_vector_processor(
+        doc, embedder=FakeEmbedder(batch_size=1), indexer=idx,
+        chunks=FakeChunkRepo(todo=[(11, "a")]), events=events,
+    )
+
+    asyncio.run(p.run(document_id=1, purge_vectors=True))
+
+    assert events == ["ensure", "commit:failed"]  # 探一下就停：没删旧向量、没嵌、也没进 embedding 态
+    assert idx.delete_calls == [] and idx.attach_calls == []
+    assert seen == ["failed"]
+    assert "向量层不可用" in (doc.error_message or "")
+
+
+def test_probe_runs_for_purge_even_with_nothing_left_to_embed():
+    """欠账为空但这一轮要清孤儿：照样碰了 Milvus，探针不能因为“不用嵌”就跳过。
+
+    探针的触发条件是 `todo or purge_vectors`；收窄回只看 todo 就把这条路漏回去了。
+    """
+    doc = _ready_doc()
+    events: list[str] = []
+    idx = ProbingIndexer(events=events)
+    p, seen = build_vector_processor(
+        doc, embedder=FakeEmbedder(), indexer=idx,
+        chunks=FakeChunkRepo(todo=[]), events=events,
+    )
+
+    asyncio.run(p.run(document_id=1, purge_vectors=True))
+
+    assert idx.ensure_calls == [9] and idx.delete_calls == [(9, 1)]
+    assert events == ["ensure", "delvec", "commit:ready"]  # 先探再删，最后收尾
+    assert seen == ["ready"] and doc.status == DocStatus.READY
+
+
 # ==================== 启动期复位：只扫自己那段的尸体 ====================
 def test_startup_reset_chunk_group_only():
     session = AsyncMock()
@@ -940,7 +1080,8 @@ def test_vector_assembly_uses_kb_dim_and_passes_purge(monkeypatch):
     asyncio.run(_run_vector_with_session(session, 1, True))
 
     # 维度取 kb.embedding_dim（4）而不是端点自己报的：collection 早就按建库时的维度定死了
-    assert calls == ["delvec:9:1", "ensure:9:4", "upsert:9"]
+    # ensure 排在 delvec 之前是有意的：探针就在一切向量层动作之前，连不上时轮不到 delete 去报错
+    assert calls == ["ensure:9:4", "delvec:9:1", "upsert:9"]
     assert doc.status == DocStatus.READY
     vector_pipeline.build_embedder.assert_called_once()  # 端点里的 base_url/api_key 得递到构造侧
 

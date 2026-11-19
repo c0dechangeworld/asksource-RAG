@@ -8,6 +8,8 @@
 牵连，正是拆分要拿的那一半收益。
 
 - 检查点二天然是批级：一批的向量与它的 vector_id 同时提交，崩了只重付那一批；
+- 但"付了账却没落库"这一格靠探针（indexer.ensure_ready）堵：它排在一切向量层动作之前
+  （包括 purge 的清孤儿），向量层整个不可用时停在花钱之前，而不是每篇白嵌一批；
 - purge_vectors 只在上游**真的重切过**时为真，续跑绝不能清（那会销毁已经付过账的批次）；
 - 降级契约：MILVUS_URI 未配置 → embedder=None，照样收尾 ready，行保持 vector_id NULL，
   日后配上 Milvus 重摄走复用分支只补向量；向量层已启用但嵌入端点缺失/维度不符 → 装配期
@@ -77,9 +79,6 @@ class VectorProcessor(PipelineBase):
         try:
             if doc.chunks_fingerprint != chunks_fingerprint(doc.file_hash):
                 raise RuntimeError("没有可复用的切片，请先完成解析与切分")
-            if purge_vectors:
-                # 重切后 chunk_id 全变，旧向量已成孤儿；续跑绝不能清（那会销毁已付账批次）
-                await self.indexer.delete_vectors(kb_id=doc.kb_id, document_id=doc.id)
             todo = await self.chunks.unvectorized(doc.id)
             doc.error_message = None
             if self.embedder is None:
@@ -89,6 +88,25 @@ class VectorProcessor(PipelineBase):
                     document_id, len(todo),
                 )
                 return
+
+            # 只要这一轮真的要碰向量层（有欠账要写，或有旧孤儿要清），就先在动手之前确认它连得上：
+            # 一是 attach 排在 embed 之后，等它报错这一批已经付掉了；不探针的代价是"每篇各白嵌一批
+            # + 用户每点一次重摄再白付一批"，探一下就归零。二是 purge 分支排在嵌入之前，而
+            # delete_by_doc 里的 has_collection 同样写在 try 外，Milvus 整个不可用时它抛的是原始
+            # grpc 错，直接落进 error_message 就是一串没有主语的技术噪声，用户看不出该去查什么。
+            # 正常路径不多花 RPC（结果记进 indexer._ensured，首批 attach 直接复用）；未启用时
+            # 向量层原语自带 no-op、压根不连 Milvus，所以探针留在 embedder 判定之后。
+            if todo or purge_vectors:
+                try:
+                    await self.indexer.ensure_ready(kb_id=doc.kb_id)
+                except Exception as exc:  # noqa: BLE001 - 探针的失败面统一就是"向量层现在不能用"
+                    raise RuntimeError(
+                        f"向量层不可用，已在动手之前停下（本轮未付任何 embedding）: {exc}"
+                    ) from exc
+
+            if purge_vectors:
+                # 重切后 chunk_id 全变，旧向量已成孤儿；续跑绝不能清（那会销毁已付账批次）
+                await self.indexer.delete_vectors(kb_id=doc.kb_id, document_id=doc.id)
             if not todo:
                 await self._advance(doc, DocStatus.READY)
                 logger.info("向量化无需补做：doc=%s 全部切片已入库", document_id)
