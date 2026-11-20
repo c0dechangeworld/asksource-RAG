@@ -83,6 +83,7 @@ class VectorProcessor(PipelineBase):
                 raise RuntimeError("没有可复用的切片，请先完成解析与切分")
             todo = await self.chunks.unvectorized(doc.id)
             doc.error_message = None
+            doc.failed_step = None
             if self.embedder is None:
                 await self._advance(doc, DocStatus.READY)
                 logger.warning(
@@ -135,7 +136,9 @@ class VectorProcessor(PipelineBase):
             logger.info("向量化完成：doc=%s 本轮补 %d 片", document_id, cursor)
         except Exception as exc:  # noqa: BLE001 - 任何异常都归置 failed，绝不穿抛
             logger.exception("向量化失败：doc=%s", document_id)
-            await self._mark_failed(doc, exc)
+            # 本处理器只可能败在向量化段（指纹拦截、向量层探针、嵌入、写 Milvus），
+            # 所以阶段直接声明而不靠推：失败时 status 未必已经进到 embedding（探针就拦在之前）
+            await self._mark_failed(doc, exc, step=DocStatus.EMBEDDING)
 
 
 async def run_vector_pipeline(
@@ -210,6 +213,7 @@ async def _run_vector_with_session(
     except Exception as exc:  # noqa: BLE001 - 装配期失败对用户可见地落在文档上，而非只进日志
         logger.warning("向量化装配失败：doc=%s (%s)", document_id, exc)
         doc.status = DocStatus.FAILED
+        doc.failed_step = DocStatus.EMBEDDING.value
         doc.error_message = str(exc)[:_ERROR_MSG_MAX]
         await session.commit()
         return

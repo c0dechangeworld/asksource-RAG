@@ -23,6 +23,7 @@ import httpx
 
 from common.core.config import settings
 from common.core.ingest_contract import Embedder
+from common.core.openai_urls import embeddings_url
 
 
 class EmbeddingError(RuntimeError):
@@ -105,7 +106,10 @@ class OpenAICompatEmbedder(Embedder):
         self._model = model
         self._dim = dim
         self._api_key = api_key
-        self._base_url = base_url.rstrip("/")
+        # 原样存：URL 拼接与规整（去空白/尾斜杠/已含 /embeddings 不双拼）全部归 embeddings_url。
+        # 本层以前自己 rstrip 再裸加 "/embeddings"，与校验侧的容错拼法是两份不同源的实现——
+        # 用户照抄厂商文档填 `…/v1/embeddings` 时「测试连接」能过、作业却 404。见 common/core/openai_urls
+        self._base_url = base_url
         self._batch_size = batch_size or settings.embedding_batch_size
         self._timeout = timeout or settings.embedding_timeout_seconds
         # 并发度：None=跟随 Settings。用 is-not-None 而非 or：0 是 falsy，or 会把显式的
@@ -152,8 +156,9 @@ class OpenAICompatEmbedder(Embedder):
     async def embed_batches(self, texts: list[str]) -> AsyncIterator[list[list[float]]]:
         """逐批产出向量：批 = 编排层的检查点，一批失败只作废这一批的请求。
 
-        也是内存契约：整篇向量不在本地攒着——100MB 文档按 chunk_size=800 约 41k 条，
-        list[float] 形态下光向量就过 GB（实测超容器 mem_limit，先 OOM 再谈不上调用失败），
+        也是内存契约：整篇向量不在本地攒着——100MB 中文文档按 chunk_size（Settings 默认 1500 字）
+        约 2.2 万条，1024 维 list[float] 形态下光向量就过 GB（实测超容器 mem_limit，
+        先 OOM 再谈不上调用失败），
         流式交出后峰值只剩当前批（开着并发时是至多 K 批）。
         """
         if not texts:
@@ -244,7 +249,7 @@ class OpenAICompatEmbedder(Embedder):
                 # Retry-After 上的批能把整个闸门占满，全局闸门就退化成了串行。
                 async with _inflight_gate(self._max_inflight) or nullcontext():
                     resp = await client.post(
-                        f"{self._base_url}/embeddings",
+                        embeddings_url(self._base_url),
                         headers={"Authorization": f"Bearer {self._api_key}"},
                         json=payload,
                     )

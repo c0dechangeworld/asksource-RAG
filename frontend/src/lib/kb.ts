@@ -40,10 +40,20 @@ export interface KbDocument {
   file_size: number
   file_hash: string
   status: string
+  /** 失败阶段（仅 status=failed 有意义）；null = 这条记录早于阶段字段，只能回落到推断 */
+  failed_step: string | null
   error_message: string | null
   chunk_count: number
   create_time: string
   update_time: string
+}
+
+/** 分页信封（对应后端 PageDocumentOut） */
+export interface Page<T> {
+  items: T[]
+  total: number
+  page: number
+  page_size: number
 }
 
 /** 我的知识库列表 */
@@ -56,9 +66,9 @@ export function getKnowledgeBase(id: number): Promise<KnowledgeBase> {
   return kbClient.request<KnowledgeBase>(`/bases/${id}`)
 }
 
-/** 库内文档列表（只读）：GET /bases/{kb_id}/documents */
-export function listDocuments(kbId: number): Promise<KbDocument[]> {
-  return kbClient.request<KbDocument[]>(`/bases/${kbId}/documents`)
+/** 库内文档分页列表：按创建时间倒序，GET /bases/{kb_id}/documents?page=&page_size= */
+export function listDocuments(kbId: number, page = 1, pageSize = 20): Promise<Page<KbDocument>> {
+  return kbClient.request<Page<KbDocument>>(`/bases/${kbId}/documents?page=${page}&page_size=${pageSize}`)
 }
 
 /** 创建知识库：同名后端返回 409（detail 已由 http 抛出为 Error.message） */
@@ -81,6 +91,14 @@ export function updateKnowledgeBase(
     method: 'PATCH',
     body: JSON.stringify(input),
   })
+}
+
+/**
+ * 删除知识库（软删，级联文档与切片；向量 collection 由后端后台任务 drop）：DELETE /bases/{kb_id}。
+ * 后端在响应发出后才 commit，调用方应乐观移除而非重拉列表。
+ */
+export function deleteKnowledgeBase(id: number): Promise<{ detail: string }> {
+  return kbClient.request<{ detail: string }>(`/bases/${id}`, { method: 'DELETE' })
 }
 
 /**

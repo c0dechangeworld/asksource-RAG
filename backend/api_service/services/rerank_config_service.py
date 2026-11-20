@@ -41,7 +41,10 @@ async def validate_rerank_endpoint(
     """实发最小 rerank 验证；形状不对抛 SystemSettingError(400)。无附带字段返回 {}。"""
     if not base_url.startswith(("http://", "https://")):
         raise SystemSettingError("API 地址必须以 http:// 或 https:// 开头", 422)
-    payload = {"model": model, "query": "ping", "documents": ["ping"], "top_n": 1}
+    payload: dict = {"query": "ping", "documents": ["ping"], "top_n": 1}
+    # model 选填（部分 rerank 服务不需模型名）：填了才带入请求体
+    if model:
+        payload["model"] = model
     try:
         async with httpx.AsyncClient(timeout=VALIDATE_TIMEOUT) as client:
             resp = await client.post(

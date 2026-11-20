@@ -445,6 +445,7 @@ def test_processor_budget_floor_guard():
     切分器纯函数不受此限（单测小预算驱动装箱是合法用法，门槛在装配处）。
 
     门槛住在 ChunkProcessor（切分那一段）：向量服务不切分，也就无从调预算。
+    预算改成 Settings 驱动后，夹取依旧生效：无论值来自默认值、环境变量还是构造参数。
     """
     from chunk_service.processor import ChunkProcessor
 
@@ -453,6 +454,36 @@ def test_processor_budget_floor_guard():
     )
     assert proc._chunk_size == 100
     assert proc._chunk_overlap == 50
+
+
+def test_processor_budget_taken_from_settings(monkeypatch):
+    """预算真值只在 Settings（构造不留字面量默认值）；显式值仍优先于 Settings。"""
+    from common.core.config import settings
+    from chunk_service.processor import ChunkProcessor
+
+    monkeypatch.setattr(settings, "chunk_size", 1234)
+    monkeypatch.setattr(settings, "chunk_overlap", 300)
+    proc = ChunkProcessor(None, parser=None, splitter=None)
+    assert (proc._chunk_size, proc._chunk_overlap) == (1234, 300)
+
+    # 夹取住在编排层，与值的来源无关：显式递的坏值同样被夹（5→地板 100，999→半预算 50）
+    proc = ChunkProcessor(None, parser=None, splitter=None, chunk_size=5, chunk_overlap=999)
+    assert (proc._chunk_size, proc._chunk_overlap) == (100, 50)
+
+
+def test_shipped_chunk_budget_survives_the_floor():
+    """出厂默认必须落在地板与半预算之间：否则 Settings 写的数不是实际用的数，调参形同失灵。
+
+    不经 monkeypatch：读的就是代码里那份默认值（同 pptx 硬边界那条出厂约定）。
+    """
+    from common.core.config import settings
+    from chunk_service.processor import ChunkProcessor
+
+    assert settings.chunk_size >= 100, "预算默认值低于地板：Settings 与实得值从出厂就不一致"
+    assert 0 <= settings.chunk_overlap <= settings.chunk_size // 2
+    proc = ChunkProcessor(None, parser=None, splitter=None)
+    assert proc._chunk_size == settings.chunk_size        # 未被夹取
+    assert proc._chunk_overlap == settings.chunk_overlap
 
 
 # ==================== 索引与计量 ====================

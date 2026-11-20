@@ -10,7 +10,8 @@
 - 两者的共同铁律：阶段异常把会话打断（pending-rollback）时也必须先回滚再把 failed 写下去；
   靠后批次失败时之前批次的提交不回退。
 - reset_interrupted_ingests：启动期只复位**本服务自己那段**的在途态（不让 prepare_ingest 恒 409）。
-- 作业入口装配：两个服务各自装配自己那一半，装配失败也得落在文档上让用户看见。
+- 作业入口装配：两个服务各自装配自己那一半，装配失败也得落在文档上让用户看见；
+  chunk 侧的切片预算（chunk_size/overlap）真值在 Settings，装配点递下去、splitter 实际收到才算生效。
 - DashScopeEmbedder：分批、按 index 恢复顺序、条数/维度校验、HTTP 错误透出；
   并发窗口（默认串行=现行为；K>1 时并行发、按批次顺序交付）与进程级在飞闸门。
   （provider 注册表与 get_embedder 已退役：端点驱动的构造与装配测试见 test_system_settings）
@@ -19,7 +20,7 @@
 - MilvusVectorIndexer：vector_id 回填=chunk_id、upsert 失败不反向清整篇、只清向量不动行、
   每个库只 ensure 一次（探针问过之后 attach 直接复用）、正文与向量同批同序。
 
-跳服务的触发与内部鉴权不在本文件：见 tests/test_ingest_services.py。
+跨服务的触发与内部鉴权不在本文件：见 tests/test_ingest_services.py。
 约定同既有测试：不用 pytest-asyncio，asyncio.run 驱动。
 运行（在 backend 目录）：
     python -m pytest tests/test_ingest_pipeline.py -v
@@ -127,14 +128,19 @@ class FakeEmbedder(Embedder):
 
 
 class FakeSplitter(TextSplitter):
-    """直接交出处方：需要精确控制切片条数/正文的用例不必去推真切分器的装箱行为。"""
+    """直接交出处方：需要精确控制切片条数/正文的用例不必去推真切分器的装箱行为。
+
+    budgets 记下编排层实际递进来的预算——Settings 驱动的粒度要端到端生效，断言得到这一层为止。
+    """
 
     def __init__(self, drafts: list[ChunkDraft]) -> None:
         self._drafts = drafts
         self.calls = 0
+        self.budgets: list[tuple[int, int]] = []
 
     def split(self, doc: ParsedDocument, *, chunk_size: int, chunk_overlap: int) -> list[ChunkDraft]:
         self.calls += 1
+        self.budgets.append((chunk_size, chunk_overlap))
         return self._drafts
 
 
@@ -296,6 +302,25 @@ def test_happy_path_lands_chunked_and_triggers():
     assert handoff.calls == [(1, True)]
 
 
+def test_chunk_budget_reaches_splitter_from_settings(monkeypatch):
+    """切片预算的真值在 Settings：不显式递时也必须取到 Settings 的值，而不是构造默认值。
+
+    断言落在 splitter 实际收到的入参上而不是 ChunkProcessor 的 kwargs：“构造默认值盖住
+    Settings”、“kwargs 收了但没往下递”这两类错只看 kwargs 都发现不了。
+    """
+    from common.core.config import settings
+
+    doc = make_doc()
+    splitter = FakeSplitter([ChunkDraft(chunk_index=0, content="a")])
+    monkeypatch.setattr(settings, "chunk_size", 1234)
+    monkeypatch.setattr(settings, "chunk_overlap", 300)
+    p, _, _ = build_chunk_processor(doc, parser=FakeParser(), splitter=splitter)
+
+    asyncio.run(p.run(document_id=1))
+
+    assert splitter.budgets == [(1234, 300)]
+
+
 def test_checkpoint_one_commits_rows_before_handoff():
     """检查点的定义就是顺序：行+行数+指纹+停点先提交，之后才唤醒对端。
 
@@ -352,6 +377,7 @@ def test_parser_error_marks_failed():
 
     assert seen == ["parsing", "failed"]
     assert doc.status == DocStatus.FAILED
+    assert doc.failed_step == DocStatus.PARSING.value  # 阶段从在途 status 推出，不给前端留猜的余地
     assert "加密" in (doc.error_message or "")
     assert chunks.calls == [] and handoff.calls == []  # 无成果可交接，也不去唤醒对端
 
@@ -376,6 +402,8 @@ def test_handoff_failure_marks_failed_without_losing_work():
 
     assert seen == ["parsing", "chunking", "chunked", "failed"]
     assert doc.status == DocStatus.FAILED
+    # 交接失败时 status 已停在 chunked，阶段只能靠调用点显式声明：不声明就退化成“阶段未知”
+    assert doc.failed_step == DocStatus.EMBEDDING.value
     assert "向量化未能启动" in (doc.error_message or "")
     assert "只会补向量" in (doc.error_message or "")  # 得告诉用户重摄不会重付解析切分的钱
     assert chunks.calls == [(9, 1, 1)]
@@ -467,11 +495,14 @@ class PoisonedSession:
         self.ops: list[str] = []
         self._status = doc.status
         self._error = doc.error_message
+        self._step = doc.failed_step
 
     async def rollback(self) -> None:
         self.ops.append("rollback")
         self.poisoned = False
-        self.doc.status, self.doc.error_message = self._status, self._error  # 丢弃在途改动
+        # 三个失败字段一起丢：真 ORM 过期的是整个对象，不会只清 status 不清 failed_step
+        self.doc.status, self.doc.error_message = self._status, self._error
+        self.doc.failed_step = self._step
 
     async def commit(self) -> None:
         if self.poisoned:
@@ -479,6 +510,7 @@ class PoisonedSession:
             raise PendingRollbackError("This Session's transaction has been rolled back")
         self.ops.append("commit")
         self._status, self._error = self.doc.status, self.doc.error_message
+        self._step = self.doc.failed_step
 
 
 def test_ingest_db_failure_still_lands_failed():
@@ -506,6 +538,7 @@ def test_ingest_db_failure_still_lands_failed():
     # parsing/chunking 两次已成 → ② 抛错时会话已坏 → 先回滚清坏态 → 再把 failed 提交成功
     assert session.ops == ["commit", "commit", "rollback", "commit"]
     assert doc.status == DocStatus.FAILED
+    assert doc.failed_step == DocStatus.CHUNKING.value  # 阶段在 rollback 之前取，回滚丢不掉它
     assert "1048" in (doc.error_message or "")
     assert handoff.calls == []  # 行没落库就不许唤醒对端
 
@@ -527,6 +560,7 @@ def test_checkpoint_commit_on_poisoned_session_still_lands_failed():
 
     assert session.ops == ["commit", "commit", "commit-raise", "rollback", "commit"]
     assert doc.status == DocStatus.FAILED
+    assert doc.failed_step == DocStatus.CHUNKING.value
     assert "rolled back" in (doc.error_message or "")  # 原因透出的是真正报错，不是默默卡在 chunking
     assert handoff.calls == []  # 指纹没落库就唤醒对端 = 让它去嵌上一轮的旧行
 
@@ -701,12 +735,14 @@ def test_vector_refuses_when_chunks_not_ready():
     asyncio.run(p.run(document_id=1))
 
     assert seen == ["failed"] and doc.status == DocStatus.FAILED
+    # 指纹拦截发生在进 embedding 之前，阶段照旧报得出：向量服务只可能败在这一段
+    assert doc.failed_step == DocStatus.EMBEDDING.value
     assert "没有可复用的切片" in (doc.error_message or "")
     assert emb.texts == [] and idx.attach_calls == [] and idx.delete_calls == []
 
 
 def test_vector_in_flight_skipped():
-    """跳服务没有锁，靠状态准入防双跑：已有作业在嵌就静默让路。"""
+    """跨服务没有锁，靠状态准入防双跑：已有作业在嵌就静默让路。"""
     doc = _ready_doc(status=DocStatus.EMBEDDING)
     emb = FakeEmbedder()
     chunks = FakeChunkRepo(todo=[(11, "a")])
@@ -762,6 +798,7 @@ def test_later_batch_failure_keeps_earlier_checkpoint():
     assert idx.delete_calls == []  # 失败不反向清整篇：那一批之外的是已付账的成果
     assert seen == ["embedding", "embedding", "failed"]
     assert doc.status == DocStatus.FAILED
+    assert doc.failed_step == DocStatus.EMBEDDING.value
 
 
 def test_vector_missing_doc_noop():
@@ -808,6 +845,7 @@ def test_probe_stops_before_paying_for_embeddings():
     assert emb.texts == [] and idx.attach_calls == []  # 没付钱，也没写向量
     assert seen == ["failed"]                          # 连 embedding 态都没进
     assert doc.status == DocStatus.FAILED
+    assert doc.failed_step == DocStatus.EMBEDDING.value  # 探不出来也得报向量段：败的是向量层
     assert "向量层不可用" in (doc.error_message or "")
     assert "本轮未付任何 embedding" in (doc.error_message or "")
     assert "connection refused" in (doc.error_message or "")  # 原始原因不能被文案吃掉
@@ -914,20 +952,22 @@ def test_probe_runs_for_purge_even_with_nothing_left_to_embed():
 # ==================== 启动期复位：只扫自己那段的尸体 ====================
 def test_startup_reset_chunk_group_only():
     session = AsyncMock()
-    session.execute.return_value = SimpleNamespace(rowcount=2)
+    session.execute.return_value = SimpleNamespace(rowcount=1)
 
     out = asyncio.run(
         reset_interrupted_ingests(session, CHUNK_IN_FLIGHT, reason=CHUNK_INTERRUPTED_MSG)
     )
 
-    assert out == 2
-    stmt = session.execute.await_args.args[0]
-    params = stmt.compile().params
-    assert "UPDATE kb_documents" in str(stmt) and "del_flag" in str(stmt)
-    assert params["status"] == DocStatus.FAILED
+    stmts = [c.args[0] for c in session.execute.await_args_list]
+    params = [s.compile().params for s in stmts]
+    # 逐状态各一条：断在解析和断在切分是两件事，合成一条 in_() 就把阶段抹平成了一个 NULL
+    assert out == len(CHUNK_IN_FLIGHT) and len(stmts) == len(CHUNK_IN_FLIGHT)
+    assert all("UPDATE kb_documents" in str(s) and "del_flag" in str(s) for s in stmts)
+    assert all(p["status"] == DocStatus.FAILED for p in params)
     # 只含 parsing/chunking：拿全集去复位就是把 vector 服务正在嵌的文档打成 failed
-    assert set(params["status_1"]) == set(CHUNK_IN_FLIGHT)
-    assert params["error_message"] == CHUNK_INTERRUPTED_MSG
+    assert {p["status_1"] for p in params} == set(CHUNK_IN_FLIGHT)
+    assert {p["failed_step"] for p in params} == {DocStatus.PARSING.value, DocStatus.CHUNKING.value}
+    assert all(p["error_message"] == CHUNK_INTERRUPTED_MSG for p in params)
     session.commit.assert_awaited()  # 复位得真落库，否则下个进程看到的还是同一堆僵尸
 
 
@@ -941,7 +981,9 @@ def test_startup_reset_vector_group_only():
 
     assert out == 1
     params = session.execute.await_args.args[0].compile().params
-    assert set(params["status_1"]) == {DocStatus.EMBEDDING}
+    # 只有一个状态，WHERE 退化成 = 而不是 in_()：绑参因此从列表变成标量，这里跟着收
+    assert params["status_1"] == DocStatus.EMBEDDING
+    assert params["failed_step"] == DocStatus.EMBEDDING.value
     # 原因按归属分开写：断在向量 = 切片已在库，重摄只补向量（不会重付解析切分）
     assert "只补向量" in params["error_message"]
 
@@ -1001,6 +1043,7 @@ def test_chunk_assembly_failure_lands_on_doc(monkeypatch):
     asyncio.run(_run_chunk_with_session(session, 1))
 
     assert doc.status == DocStatus.FAILED
+    assert doc.failed_step == DocStatus.PARSING.value  # 适配器都没装起来，败的必然是解析段
     assert "另存为 .pptx" in (doc.error_message or "")
     session.commit.assert_awaited()
 
@@ -1036,6 +1079,30 @@ def test_chunk_assembly_wires_adapters_without_vector_layer(monkeypatch):
     proc.run.assert_awaited_once_with(document_id=1)
 
 
+def test_chunk_assembly_passes_budget_from_settings(monkeypatch):
+    """装配点把 Settings 里的预算显式递下去：“改了环境变量却停在构造默认值上”靠这条挡。
+
+    构造侧的 None=读 Settings 已能兜住最终数值，但光看结果分不出是装配点递的还是
+    构造内建的；这条钉的是装配链路本身。与上面那条各守一端：那条验 splitter 收到什么，
+    这条验 _run_chunk_with_session 读 Settings。
+    """
+    from common.core.config import settings
+
+    doc = make_doc()
+    session = AsyncMock()
+    _patch_repos(monkeypatch, doc, None)
+    monkeypatch.setattr(settings, "chunk_size", 1234)
+    monkeypatch.setattr(settings, "chunk_overlap", 300)
+    monkeypatch.setattr("common.core.ingest_client.vector_trigger", lambda: FakeHandoff())
+    cls = Mock(return_value=SimpleNamespace(run=AsyncMock()))
+    monkeypatch.setattr(chunk_pipeline, "ChunkProcessor", cls)
+
+    asyncio.run(_run_chunk_with_session(session, 1))
+
+    assert cls.call_args.kwargs["chunk_size"] == 1234
+    assert cls.call_args.kwargs["chunk_overlap"] == 300
+
+
 def _patch_vector_env(monkeypatch, *, enabled=True, endpoint=None):
     """向量装配的两个外部依赖：MILVUS 开关 + 嵌入口（端点整包从 DB 密文解出）。"""
     import common.services.embedding_config_service as ecs
@@ -1058,6 +1125,7 @@ def test_vector_assembly_requires_active_endpoint(monkeypatch):
     asyncio.run(_run_vector_with_session(session, 1, False))
 
     assert doc.status == DocStatus.FAILED
+    assert doc.failed_step == DocStatus.EMBEDDING.value
     assert "未配置嵌入端点" in (doc.error_message or "")
 
 
@@ -1077,6 +1145,7 @@ def test_vector_assembly_blocks_dim_mismatch(monkeypatch):
     asyncio.run(_run_vector_with_session(session, 1, False))
 
     assert doc.status == DocStatus.FAILED
+    assert doc.failed_step == DocStatus.EMBEDDING.value
     assert "维度" in (doc.error_message or "")
     vector_pipeline.build_embedder.assert_not_called()  # 拦在构造之前，不能先建好再报错
 

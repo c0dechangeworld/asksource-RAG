@@ -4,12 +4,14 @@
  * 新建走弹窗（KbFormModal）；成功后关弹窗、乐观前置新库到列表并弹 Toast。
  * 列表接口 GET /api/kb/v1/bases；创建 POST 同名返回 409（弹窗内就地提示）。
  * 「共享」弹可见性选择对话框（KbShareModal），PATCH /bases/{id} 真实提交 visibility。
+ * 「删除」二次确认后 DELETE /bases/{id}（软删级联文档切片），乐观移除卡片行；失败 Toast 透出后端 detail。
  */
 import { useCallback, useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { listKnowledgeBases, VISIBILITY_LABELS } from '@/lib/kb'
+import { deleteKnowledgeBase, listKnowledgeBases, VISIBILITY_LABELS } from '@/lib/kb'
 import type { KbVisibility, KnowledgeBase } from '@/lib/kb'
 import { getToken } from '@/lib/auth'
+import { openLoginModal } from '@/lib/authModal'
 import GuestLoginCard from '@/components/auth/GuestLoginCard'
 import KbFormModal from '@/components/kb/KbFormModal'
 import KbShareModal from '@/components/kb/KbShareModal'
@@ -36,6 +38,8 @@ export default function KBPage() {
   const [modalOpen, setModalOpen] = useState(false)
   // 共享弹窗的目标库；null = 关闭
   const [shareTarget, setShareTarget] = useState<KnowledgeBase | null>(null)
+  // 删除在途标记（kbId）：只禁用当前卡片按钮，不阻塞其它卡片
+  const [deletingId, setDeletingId] = useState<number | null>(null)
   const [toast, setToast] = useState<ToastState | null>(null)
 
   const refresh = useCallback(async () => {
@@ -77,6 +81,22 @@ export default function KBPage() {
     })
   }
 
+  /** 删除：二次确认后软删；后端响应后才 commit，重拉会读到旧行，故乐观移除卡片 */
+  async function handleDelete(e: React.MouseEvent, kb: KnowledgeBase) {
+    e.stopPropagation() // 卡片整体可点，拦冒泡防误跳详情页
+    if (!window.confirm(`确定删除知识库「${kb.name}」？库内文档与切片将一并删除，不可恢复`)) return
+    setDeletingId(kb.id)
+    try {
+      await deleteKnowledgeBase(kb.id)
+      setKbs((prev) => prev.filter((k) => k.id !== kb.id))
+      setToast({ message: `知识库「${kb.name}」已删除`, tone: 'success' })
+    } catch (err) {
+      setToast({ message: err instanceof Error ? err.message : '删除失败', tone: 'error' })
+    } finally {
+      setDeletingId(null)
+    }
+  }
+
   /** 键盘直达卡片时 Enter/空格会同时触发按钮 keydown 冒泡；在卡片层统一拦来自按钮的冒泡 */
   function cardKeyDown(e: React.KeyboardEvent, kb: KnowledgeBase) {
     if ((e.target as HTMLElement).closest('button')) return // 按钮自己的事件不触发导航
@@ -96,7 +116,7 @@ export default function KBPage() {
         </div>
         <button
           type="button"
-          onClick={() => (loggedIn ? setModalOpen(true) : navigate('/login', { state: { from: '/kb' } }))}
+          onClick={() => (loggedIn ? setModalOpen(true) : openLoginModal())}
           className="rounded-lg bg-gray-900 px-4 py-2 text-sm font-medium text-white transition hover:bg-black active:scale-[.99]"
         >
           + 新建知识库
@@ -165,14 +185,24 @@ export default function KBPage() {
                   <span>维度 {kb.embedding_dim}</span>
                   <span title={kb.create_time}>{formatDate(kb.create_time)}</span>
                 </div>
-                {/* 共享入口：弹可见性选择对话框，真实 PATCH 提交；onClick 拦冒泡防误触卡片导航 */}
-                <button
-                  type="button"
-                  onClick={(e) => handleShare(e, kb)}
-                  className="mt-2.5 self-start rounded-md border border-gray-300 px-2.5 py-1 text-xs font-medium text-gray-700 transition hover:bg-gray-50"
-                >
-                  共享
-                </button>
+                {/* 卡片操作区：共享/删除；onClick 均拦冒泡防误触卡片导航 */}
+                <div className="mt-2.5 flex items-center gap-2 self-start">
+                  <button
+                    type="button"
+                    onClick={(e) => handleShare(e, kb)}
+                    className="rounded-md border border-gray-300 px-2.5 py-1 text-xs font-medium text-gray-700 transition hover:bg-gray-50"
+                  >
+                    共享
+                  </button>
+                  <button
+                    type="button"
+                    disabled={deletingId === kb.id}
+                    onClick={(e) => void handleDelete(e, kb)}
+                    className="rounded-md border border-red-200 px-2.5 py-1 text-xs font-medium text-red-600 transition hover:bg-red-50 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    {deletingId === kb.id ? '删除中…' : '删除'}
+                  </button>
+                </div>
               </li>
             ))}
           </ul>

@@ -22,36 +22,58 @@ def get_user_repo(session: DBSession) -> UserRepository:
     return UserRepository(session)
 
 
+async def _resolve_user(
+    session: AsyncSession,
+    credentials: HTTPAuthorizationCredentials | None,
+) -> User | None:
+    """凭据 → 用户，任一环节不成立即 None。这里是“谁算登录着”的唯一口径，
+    强制与可选两条路径共用：两处各写一份解码规则，早晚会写成两套，而口径不一致
+    意味着同一个 token 在某个接口是登录、在另一个接口是游客。"""
+    if credentials is None:
+        return None
+    try:
+        payload = decode_token(credentials.credentials, expected_type="access")
+        user_id = int(payload.get("sub"))
+    except (TokenDecodeError, TypeError, ValueError):
+        return None
+    user = await UserRepository(session).get_by_id(user_id)
+    if user is None or not user.is_active:
+        return None
+    return user
+
+
 async def get_current_user(
     session: DBSession,
     credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer_scheme)] = None,
 ) -> User:
     """校验 access token 并返回当前登录用户，失败抛 401。"""
-    unauthorized = HTTPException(
-        status_code=status.HTTP_401_UNAUTHORIZED,
-        detail="未认证或凭证无效",
-        headers={"WWW-Authenticate": "Bearer"},
-    )
-    if credentials is None:
-        raise unauthorized
-
-    try:
-        payload = decode_token(credentials.credentials, expected_type="access")
-    except TokenDecodeError:
-        raise unauthorized from None
-
-    try:
-        user_id = int(payload.get("sub"))
-    except (TypeError, ValueError):
-        raise unauthorized from None
-
-    user = await UserRepository(session).get_by_id(user_id)
-    if user is None or not user.is_active:
-        raise unauthorized
+    user = await _resolve_user(session, credentials)
+    if user is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="未认证或凭证无效",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
     return user
 
 
 CurrentUser = Annotated[User, Depends(get_current_user)]
+
+
+async def get_optional_user(
+    session: DBSession,
+    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer_scheme)] = None,
+) -> User | None:
+    """可选鉴权：登录着就返回用户，否则返回 None（游客），**绝不抛 401**。
+
+    只给需要“登录/游客双轨”的接口用（目前仅 POST /chat）。凭据缺失、解码失败、
+    用户不存在或已禁用一律降级为游客而不报错——一个过期 token 不该让游客问答直接
+    失败；而“禁用用户当游客使”在本项目无风险：游客能做的事严格是登录态的子集。
+    """
+    return await _resolve_user(session, credentials)
+
+
+OptionalUser = Annotated[User | None, Depends(get_optional_user)]
 
 
 async def require_superuser(user: CurrentUser) -> User:

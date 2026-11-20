@@ -434,15 +434,26 @@ class PipelineBase:
         doc.status = status
         await self._session.commit()
 
-    async def _mark_failed(self, doc: KbDocument, exc: Exception) -> None:
-        """置 failed + 透出给用户的原因；先回滚坏会话，再把状态写下去。
+    async def _mark_failed(
+        self, doc: KbDocument, exc: Exception, *, step: DocStatus | None = None
+    ) -> None:
+        """置 failed + 透出给用户的原因与失败阶段；先回滚坏会话，再把状态写下去。
 
         顺序是关键：任一阶段的 SQL 异常（如 kb_chunks 的 1048 NOT NULL 冲突）会把会话打成
         pending-rollback，此时直接 commit 必抛 PendingRollbackError 且**改动一并作废**——
         旧写法 rollback 后就收工，结果是 status 与 error_message 双双丢失，文档永久停在最后一次
         成功提交的在途态（parsing/chunking/embedding），而 prepare_ingest 拒绝在途文档，重摄只能 409。
-        回滚会丢弃未提交的赋值（真 ORM 会把对象整体过期），所以状态必须在回滚**之后**重新赋一次。
+        回滚会丢弃未提交的赋值（真 ORM 会把对象整体过期），所以状态必须在回滚**之后**重新赋一次；
+        failed_step 同理，但它必须在回滚**之前**取——`doc.status` 到了回滚后就读不到在途阶段了。
+
+        step 由调用点声明（它比谁都知道自己在哪一段）：chunk 侧交接失败时 status 已停在
+        chunked，不声明就会被当成“不是三段之一”而丢掉阶段。省略时回退到当前在途 status；
+        两者都拿不到（复用判定、指纹拦截这类前置失败）就写 NULL，让读方知道“阶段未知”
+        而不是相信一个好看的默认值。
         """
+        failed_step = step if step in IN_FLIGHT_STATUSES else None
+        if failed_step is None and doc.status in IN_FLIGHT_STATUSES:
+            failed_step = DocStatus(doc.status)
         reason = str(exc)[:_ERROR_MSG_MAX]
         try:
             await self._session.rollback()  # 先清坏态；健康会话上回滚也只是空操作，不伤已提交的中间态
@@ -451,6 +462,7 @@ class PipelineBase:
             return
         doc.status = DocStatus.FAILED
         doc.error_message = reason
+        doc.failed_step = failed_step.value if failed_step else None
         try:
             await self._session.commit()
         except Exception:  # noqa: BLE001
@@ -477,14 +489,21 @@ async def reset_interrupted_ingests(
     statuses 必传且只该传自己那组（CHUNK_IN_FLIGHT / VECTOR_IN_FLIGHT）：拆服务后
     “进程刚起不可能有在途作业”这个前提只对自己的段成立，拿全集去复位就是把对端
     正在跑的作业打成 failed（那才是真 bug）。刻意仍不做租约/心跳表，当前量级不值。
+
+    逐状态各发一条 UPDATE 而不是一条 in_() ：尸体断在解析还是断在向量得分开记，
+    否则前端只能回到 chunk_count 猜那段的老路。也不能写成 `failed_step = status`：
+    MySQL 的 SET 是从左到右就地生效的，先跑 `status='failed'` 再取 status 就只会拿到新值。
     """
-    result = await session.execute(
-        update(KbDocument)
-        .where(
-            KbDocument.status.in_(sorted(statuses)),
-            KbDocument.del_flag == 0,
+    total = 0
+    for st in sorted(statuses, key=lambda s: s.value):
+        result = await session.execute(
+            update(KbDocument)
+            .where(
+                KbDocument.status == st,
+                KbDocument.del_flag == 0,
+            )
+            .values(status=DocStatus.FAILED, failed_step=st.value, error_message=reason)
         )
-        .values(status=DocStatus.FAILED, error_message=reason)
-    )
+        total += result.rowcount or 0
     await session.commit()
-    return result.rowcount or 0
+    return total

@@ -10,7 +10,7 @@
 - LLM 端点配置：chat URL 拼接宽容度；校验失败不落库/不改库；整包密文往返；
   改地址留 key 续用；首条自动置选用；删选用顺延；悬空回退；回显仅 key masked。
   （选用/顺延/回退等底座语义由 LLM 侧测试统一覆盖，各域共用 EndpointConfigService）
-- 嵌入端点配置：embeddings URL 拼接；实测 dim 随包落库/更新重测；回显 dim；
+- 嵌入端点配置：embeddings URL 拼接（校验侧与实发侧同源）；实测 dim 随包落库/更新重测；回显 dim；
   两域同库互不串域。
 - 重排序端点配置：rerank URL 拼接（容忍贴全 /rerank(s)）；relevance_score 数值校验；
   落包无附带字段；三域同库互不串域（消费链路待检索侧接线，本域只验配置面）。
@@ -394,6 +394,7 @@ def test_llm_list_masks_key_only(monkeypatch):
 
 
 # ==================== 嵌入端点配置 ====================
+from common.core.openai_urls import embeddings_url  # noqa: E402
 from common.services import embedding_config_service as ecs  # noqa: E402
 from common.services.embedding_config_service import EmbeddingConfigService  # noqa: E402
 
@@ -416,10 +417,41 @@ def _emb_service(monkeypatch, *, dim=1024, validate_ok=True):
 
 
 def test_embeddings_url_tolerant_joins():
-    assert ecs._embeddings_url("https://x.cn/v1") == "https://x.cn/v1/embeddings"
-    assert ecs._embeddings_url("https://x.cn/v1/") == "https://x.cn/v1/embeddings"
-    # 手滑贴全了也不双拼
-    assert ecs._embeddings_url("https://x.cn/v1/embeddings") == "https://x.cn/v1/embeddings"
+    assert embeddings_url("https://x.cn/v1") == "https://x.cn/v1/embeddings"
+    assert embeddings_url("https://x.cn/v1/") == "https://x.cn/v1/embeddings"
+    # 手滑贴全了也不双拼：厂商文档常直接给 …/v1/embeddings 全地址，照抄就是这种填法
+    assert embeddings_url("https://x.cn/v1/embeddings") == "https://x.cn/v1/embeddings"
+
+
+@pytest.mark.parametrize(
+    "base", ["https://x.cn/v1", "https://x.cn/v1/", "https://x.cn/v1/embeddings"],
+)
+@pytest.mark.parametrize("full_path", [False, True])
+def test_embeddings_url_validate_and_run_agree(monkeypatch, base, full_path):
+    """不变式：校验侧与跑作业侧对同一个 base_url 必须发出同一个 URL。
+
+    现网 404 的成因是两侧各写一份拼法（校验侧容错、实发侧裸加）：单侧用例永远发现
+    不了另一侧写错，于是「测试连接」通过而作业 404。这条把两侧钉成同源，是防复活的护栏。
+    full_path 用来模拟用户照抄厂商文档把 /embeddings 也填进地址栏（端点行存的可能是全路径）。
+    """
+    urls: list[str] = []
+
+    async def fake_post(url, headers=None, json=None, **_):
+        urls.append(str(url))
+        return httpx.Response(
+            200, request=httpx.Request("POST", url),
+            json={"data": [{"index": 0, "embedding": [0.0] * 4}]},
+        )
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", AsyncMock(side_effect=fake_post))
+    base = base.rstrip("/") + "/embeddings" if full_path and not base.endswith("/embeddings") else base
+
+    asyncio.run(ecs.validate_embedding_endpoint(base_url=base, model="m", api_key="sk-12345678"))
+    validated = urls[-1]
+    asyncio.run(build_embedder(model="m", dim=4, base_url=base, api_key="sk-x").embed(["hi"]))
+
+    # 三个值同一：两侧实发 URL 相等，且都等于公共拼法（等于它才不会又长出第四份实现）
+    assert urls[-1] == validated == embeddings_url(base) == "https://x.cn/v1/embeddings"
 
 
 def test_validate_embedding_parses_dim_and_rejects_bad_shape(monkeypatch):
@@ -593,3 +625,103 @@ def test_rerank_create_no_extras_first_active_three_domains_isolated(monkeypatch
     assert asyncio.run(emb.list_endpoints()) == []
     assert asyncio.run(emb.get_active_endpoint()) is None
     assert (asyncio.run(svc.get_active_endpoint()))["id"] == eid
+
+
+# ==================== VLM（视觉模型）端点配置 ====================
+from common.services import vlm_config_service as vcs  # noqa: E402
+from common.services.vlm_config_service import VlmConfigService  # noqa: E402
+
+
+def _vlm_service(monkeypatch):
+    """内存仓储的 VLM 域 svc；validate 缺省打桩为成功（无附带字段）并记录调用。"""
+    svc = VlmConfigService(AsyncMock())
+    repo = _FakeLlmRepo()
+    svc._repo = repo
+    calls: list[dict] = []
+
+    async def _validate(*, base_url, model, api_key):
+        calls.append({"base_url": base_url, "model": model, "api_key": api_key})
+        return {}
+
+    monkeypatch.setattr(vcs, "validate_vlm_endpoint", _validate)
+    return svc, repo, calls
+
+
+def test_validate_vlm_sends_image_and_checks_chat_shape(monkeypatch):
+    """真发带图 chat：请求体带 image_url content part；响应 choices[0].message 为对象即通过，坏形状 400。"""
+    ok = httpx.Response(
+        200, request=httpx.Request("POST", "https://x/chat/completions"),
+        json={"choices": [{"message": {"role": "assistant", "content": "red"}}]},
+    )
+    posted: dict = {}
+
+    async def _post(self, url, **kwargs):
+        posted["url"] = url
+        posted["json"] = kwargs["json"]
+        return ok
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", _post)
+    out = asyncio.run(vcs.validate_vlm_endpoint(
+        base_url="https://x/v1", model="qwen-vl", api_key="sk-12345678",
+    ))
+    assert out == {}  # VLM 无"实测维度"这类需固化的附带事实
+    assert posted["url"] == "https://x/v1/chat/completions"
+    content = posted["json"]["messages"][0]["content"]
+    assert any(part.get("type") == "image_url" for part in content)  # 真的带了图
+    assert posted["json"]["model"] == "qwen-vl"
+
+    # 缺 model 时请求体不携带 model 字段（选填契约）
+    posted.clear()
+    asyncio.run(vcs.validate_vlm_endpoint(
+        base_url="https://x/v1", model="", api_key="sk-12345678",
+    ))
+    assert "model" not in posted["json"]
+
+    weird = httpx.Response(
+        200, request=httpx.Request("POST", "https://x/chat/completions"), json={"data": []},
+    )
+    monkeypatch.setattr(httpx.AsyncClient, "post", AsyncMock(side_effect=lambda *a, **k: weird))
+    with pytest.raises(SystemSettingError, match="未保存"):
+        asyncio.run(vcs.validate_vlm_endpoint(
+            base_url="https://x/v1", model="m", api_key="sk-12345678",
+        ))
+
+
+def test_vlm_create_no_extras_first_active_four_domains_isolated(monkeypatch):
+    """落包仅四字段（dim 不许混进 VLM 域）；首条置选用；四域同库互不串域。"""
+    svc, repo, _ = _vlm_service(monkeypatch)
+    eid = asyncio.run(svc.create(
+        label=" qwen-vl ", base_url="https://x/v1/", model="Qwen/Qwen2.5-VL",
+        api_key="sk-secret123", actor_id=1, actor_name="admin",
+    ))
+    cfg = json.loads(decrypt_secret(repo.rows[vcs.ENDPOINT_PREFIX + eid].value_encrypted))
+    assert set(cfg) == {"label", "base_url", "model", "api_key"}
+    assert cfg["label"] == "qwen-vl" and cfg["base_url"] == "https://x/v1"  # strip/归一
+    assert decrypt_secret(repo.rows[vcs.DEFAULT_KEY].value_encrypted) == eid
+
+    emb, _, _ = _emb_service(monkeypatch)
+    emb._repo = repo  # 同一张存储表：嵌入域看不见 VLM 行与选用位
+    assert asyncio.run(emb.list_endpoints()) == []
+    assert asyncio.run(emb.get_active_endpoint()) is None
+    assert (asyncio.run(svc.get_active_endpoint()))["id"] == eid
+
+
+def test_has_any_endpoint_counts_rows_without_decrypting(monkeypatch):
+    """存在性与可用性是两个问题：前者不碰密码，后者才能报“解不开”。
+
+    两条断言必须一起看：密文解不开时 get_active_endpoint 回 None（消费侧确实拿不到
+    可用端点），而 has_any_endpoint 仍为 True——把 SECRET_KEY 变更这类配置事故在装配
+    阶段抹平成“没人配过”，扫描件就会静默停在占位块而不是报错（chunk 无 cryptography，
+    它只能问“行在不在”，解不解得开交给真要用它的 vector）。
+    """
+    svc, repo, _ = _vlm_service(monkeypatch)
+    assert asyncio.run(svc.has_any_endpoint()) is False  # 空表：不注入提取器，行为同今日
+
+    asyncio.run(repo.upsert(
+        vcs.ENDPOINT_PREFIX + "dead", "这不是 Fernet 密文", actor_id=1, actor_name="admin"
+    ))
+    assert asyncio.run(svc.get_active_endpoint()) is None
+    assert asyncio.run(svc.has_any_endpoint()) is True
+
+    asyncio.run(repo.soft_delete(vcs.ENDPOINT_PREFIX + "dead", actor_id=1, actor_name="admin"))
+    assert asyncio.run(svc.has_any_endpoint()) is False  # 软删行不算“配过”

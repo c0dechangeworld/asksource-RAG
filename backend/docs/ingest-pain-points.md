@@ -142,6 +142,11 @@ OOXML 的峰值由 XML 树 + 块流决定：120k 段落的 docx，**递路径与
 （列表 8,856 + 1024 个 PyFloat 24,576）⇒ 约 **1307MB**，超过容器 `mem_limit: 1g`；
 换 `array('f')` 每条 **4,176B** ⇒ 约 163MB（8× 省）。
 
+*现状注记*：预算真值后来上移成了 `Settings.chunk_size`（现默认 **1500** 字、`chunk_overlap` 200），
+上面那笔 41k/1307MB 是当时 800 的实测，**不改数**——篡改实测账面比账面过期更难查。按 1500 字同口径
+重算约 **2.2 万 chunks / ≈700MB**：降了近三成，但量级结论一个字都不变（vector-svc 如今的
+`mem_limit` 只有 384m，一次性攒整篇向量照样爆）。
+
 **已落地的解法**：`Embedder.embed_batches` 逐批产出，整篇向量列不再一次性存活——峰值退化到
 "当前批"（默认实现仍是整篇一批，所以新接入的 embedder 应尽量覆盖它）。`array('f')` 那条 8× 红利
 属另一条路线，未做。
@@ -152,6 +157,13 @@ OOXML 的峰值由 XML 树 + 块流决定：120k 段落的 docx，**递路径与
 `parse` 逐页 `pngs.pop`、候选图按 `cid` `clips.pop`（每 cid 在 pairs/tail 二分中恰好消费一次）。
 生产装配是"注 OCR、不注视觉提取器"，旧行为等于先把整页 PNG 全烧出来再抛 `ScannedPageError`，
 那笔字节无人消费。
+
+*现状注记*（2026-11-20 视觉链路接通后）：提取器现在**会**被注入——实现体在 `vector_service/vision.py`
+（凭据与 cryptography 都在那侧），chunk 经内部 REST 递图；判定条件是 `vector_service_url` 非空
+**且**对端登记过至少一条 VLM 端点（`has_any_endpoint`，只看行在不在、不解密）。没登记时行为
+逐字不变。代价随之从纸面变成真的：`with_extractor=True` 下 `_extract` 会把**所有**路由页一次性
+渲染驻留，上百页扫描件对着 chunk-svc 的 1g 是新风险（挂账清单已记，与 OCR 时代“无人消费的字节”
+是同一笔账的两头）。
 
 **最容易被忽略的约束**：`page_no in pngs` 原本同时充当"路由页判据"和"整页图数据源"。直接删渲染
 会让 `ScannedPageError` 语义漂移——扫描页被静默当文本页，那是**行为改变**而不是省内存。
@@ -294,3 +306,5 @@ api 里两样都没有。部署侧以 `docker compose config` 渲染验证——
 | 唤醒丢失的扫尾循环 | 刻意不做（见六） | 触发条件：停在 `chunked`/`failed` 等用户点重摄的频率超过写一条扫尾循环的成本；真做也是低频定时扫 `chunked`，不是队列 |
 | chunk / vector 拆成独立镜像 | 已落地（见六） | 三镜像三份 requirements，`SERVICE_ROLE` 固化进各自 Dockerfile；目录同步按服务分开，共享层唯一一份在 `common/` |
 | 跨 worker 的全局摄取闸门 | 未做 | 闸门只在**本进程本事件循环**内生效，n 个 worker 就是 n×limit；真要不超卖得引 Redis（见 四.3） |
+| VLM 转写结果缓存 | 刻意不做 | 转写发生在阶段①、而切片指纹的复用判断在②之后，所以**重摄会重付全部 VLM**（upsert 幂等只覆盖向量）。要省这笔得按 (file_hash, 页, dpi, 提示词版本) 缓存转写文本；触发条件：扫描件重摄成常态，或 VLM 账单已经看得见 |
+| 注入后整页 PNG 一次性驻留 | 未做 | 见 3.4 现状注记：`with_extractor=True` 时 `_extract` 先把全部路由页渲染完，消费却在后面逐页 `pop`。改法是渲染与转写交错（逐页消费已就位，缺的是“别提前烧”） |

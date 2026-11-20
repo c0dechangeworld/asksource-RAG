@@ -21,6 +21,20 @@ class KnowledgeBaseRepository(BaseRepository):
     async def list_by_owner(self, owner_id: int) -> list[KnowledgeBase]:
         return list(await self.list(KnowledgeBase.owner_id == owner_id))
 
+    async def list_public(self) -> list[KnowledgeBase]:
+        """已公开且可用的库：游客问答的检索范围。
+
+        这是 **全项目第一条跨用户读库路径**（此前 visibility 只是落库标记）：范围严格
+        限问答检索，不跟到库/文档的浏览接口——那些仍只按 owner_id 过滤。
+        archived 库一并排除：停用即表示不再对外提供依据。
+        """
+        return list(
+            await self.list(
+                KnowledgeBase.visibility == "public",
+                KnowledgeBase.status == "active",
+            )
+        )
+
     async def name_taken(self, owner_id: int, name: str, *, exclude_id: int | None = None) -> bool:
         """同用户下库名唯一性检查（应用层保证，不建 DB 约束以兼容软删除）。"""
         stmt: Select = (
@@ -37,6 +51,18 @@ class KbDocumentRepository(BaseRepository):
 
     async def list_by_kb(self, kb_id: int) -> list[KbDocument]:
         return list(await self.list(KbDocument.kb_id == kb_id))
+
+    async def page_by_kb(self, kb_id: int, *, offset: int, limit: int) -> list[KbDocument]:
+        """分页取库内文档：主序与 list 一致（create_time 倒序）；同秒并列时补 id
+        次级序保证全序——否则 offset 分页跨页会重漏。"""
+        stmt = (
+            self.base_select()
+            .where(KbDocument.kb_id == kb_id)
+            .order_by(KbDocument.create_time.desc(), KbDocument.id.desc())
+            .offset(offset)
+            .limit(limit)
+        )
+        return list((await self._session.execute(stmt)).scalars().all())
 
     async def get_by_kb_and_name(self, kb_id: int, name: str) -> KbDocument | None:
         """同名重传覆盖语义的查找入口：(kb_id, name) 定位现存记录。"""
@@ -118,6 +144,22 @@ class KbChunkRepository(BaseRepository):
         self._session.add_all(rows)
         await self._session.flush()  # 拿自增 id 作为 Milvus 主键（vector_id 由 vector 服务逐批回填）
         return [r.id for r in rows]
+
+    async def list_searchable_by_ids(self, chunk_ids: list[int]) -> list[KbChunk]:
+        """按 id 取切片正文（问答拼装上下文用）：**只给向量已形成的行**。
+
+        为什么必带 `vector_id IS NOT NULL`：断点续跑决策里写明的读路径义务——向量化
+        失败的切片在 MySQL 有行、在 Milvus 无向量，它根本不可能出现在召回结果里；
+        即使上游传了脏 id（或 chunk_id 与向量已不一致），也不能把没入索引的正文送进 prompt。
+        不走 base_select() 以外的过滤叠加，故 del_flag 仍靠 base_select 默认注入。
+        """
+        if not chunk_ids:
+            return []
+        stmt = (
+            self.base_select()
+            .where(KbChunk.id.in_(chunk_ids), KbChunk.vector_id.is_not(None))
+        )
+        return list((await self._session.execute(stmt)).scalars().all())
 
     async def count_by_document(self, document_id: int) -> int:
         """文档现存切片行数（断点续跑时用来回填 chunk_count）。"""

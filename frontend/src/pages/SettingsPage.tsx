@@ -38,7 +38,7 @@ function formatDate(iso: string | null): string {
 
 type ToastState = { message: string; tone: 'success' | 'error' } | null
 
-/** 端点表单四字段（create 全必填；edit 的 api_key 空串=沿用旧 key） */
+/** 端点表单四字段（create 的 label/base_url/api_key 必填，model 选填；edit 的 api_key 空串=沿用旧 key） */
 interface EndpointForm {
   label: string
   base_url: string
@@ -87,7 +87,7 @@ const SECTIONS: SectionMeta[] = [
     id: 'ai',
     label: 'AI 服务配置',
     title: 'AI 服务配置',
-    desc: '登记嵌入、大模型与重排序服务的端点（API 地址 + Key + 模型）。可保存多条，同时只选用一条；保存前实发连通性校验，通过才加密入库，回显仅为掩码。',
+    desc: '登记嵌入、大模型、重排序与视觉模型的端点（API 地址 + Key，模型名选填）。可保存多条，同时只选用一条；保存前实发连通性校验，通过才加密入库，回显仅为掩码。',
     superOnly: true,
     icon: (
       <svg width={16} height={16} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round">
@@ -224,11 +224,11 @@ function PlaceholderSection({ meta }: { meta: SectionMeta }) {
 }
 
 // ==================== AI 服务配置分区 ====================
-/** 三域顺序排布：底座同构，差异只在文案与嵌入域行内的实测维度徽章（由数据 dim 字段驱动） */
+/** 四域顺序排布：底座同构，差异只在文案与嵌入域行内的实测维度徽章（由数据 dim 字段驱动） */
 function AiSection({ meta, onToast }: { meta: SectionMeta; onToast: (t: ToastState) => void }) {
   return (
     <SectionShell meta={meta}>
-      <div className="border-b border-gray-100 pb-8">
+      <div className="border-b border-gray-100 pb-5">
         <h4 className="text-sm font-semibold text-gray-800">嵌入服务（向量化）</h4>
         <p className="mt-1 text-xs text-gray-500">
           文档摄取时向量化用选用端点；新建知识库会固化当时选用端点的模型与实测维度，
@@ -236,18 +236,26 @@ function AiSection({ meta, onToast }: { meta: SectionMeta; onToast: (t: ToastSta
         </p>
         <EndpointManager domain="embedding" onToast={onToast} modelPlaceholder="如 BAAI/bge-m3" />
       </div>
-      <div className="border-b border-gray-100 py-8">
+      <div className="border-b border-gray-100 py-5">
         <h4 className="text-sm font-semibold text-gray-800">大模型服务（LLM）</h4>
         <p className="mt-1 text-xs text-gray-500">问答生成用选用端点，需 OpenAI 兼容 chat 接口。</p>
         <EndpointManager domain="llm" onToast={onToast} modelPlaceholder="如 deepseek-ai/DeepSeek-V3" />
       </div>
-      <div className="py-8">
+      <div className="border-b border-gray-100 py-5">
         <h4 className="text-sm font-semibold text-gray-800">重排序模型（Rerank）</h4>
         <p className="mt-1 text-xs text-gray-500">
           检索结果精排用选用端点，需 OpenAI 兼容 rerank 接口；
           检索链路尚未接入重排，登记后先备好，接线时直接生效。
         </p>
         <EndpointManager domain="rerank" onToast={onToast} modelPlaceholder="如 BAAI/bge-reranker-v2-m3" />
+      </div>
+      <div className="py-5">
+        <h4 className="text-sm font-semibold text-gray-800">视觉模型（VLM）</h4>
+        <p className="mt-1 text-xs text-gray-500">
+          PDF 扫描页转写与内容图结构化用选用端点，需 OpenAI 兼容、支持图片输入的 chat 接口
+          （保存时实发一张测试图验证）；摄取视觉链路尚未装配，登记后先备好，接线时直接生效。
+        </p>
+        <EndpointManager domain="vlm" onToast={onToast} modelPlaceholder="如 Qwen/Qwen3-VL-8B-Instruct" />
       </div>
     </SectionShell>
   )
@@ -398,14 +406,16 @@ function EndpointManager({
                 <div className="flex min-w-0 items-center gap-2">
                   <span className="truncate text-sm font-medium text-gray-900">{ep.label}</span>
                   {ep.is_default && (
-                    <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-gray-200 px-2 py-0.5 text-xs font-medium text-gray-800">
-                      <span className="h-1.5 w-1.5 rounded-full bg-gray-500" />
+                    <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-emerald-50 px-2 py-0.5 text-xs font-medium text-emerald-700">
+                      <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
                       选用中
                     </span>
                   )}
-                  <span className="shrink-0 rounded bg-gray-100 px-1.5 py-0.5 font-mono text-xs text-gray-600">
-                    {ep.model}
-                  </span>
+                  {ep.model && (
+                    <span className="shrink-0 rounded bg-gray-100 px-1.5 py-0.5 font-mono text-xs text-gray-600">
+                      {ep.model}
+                    </span>
+                  )}
                   {/* 嵌入域专属：校验时实测的向量维度（建库固化的就是它） */}
                   {ep.dim != null && (
                     <span className="shrink-0 rounded bg-gray-100 px-1.5 py-0.5 font-mono text-xs text-gray-600">
@@ -440,7 +450,11 @@ function EndpointManager({
           <div className="border-t border-gray-100 bg-gray-50/60 px-5 py-4">
             <div className="flex flex-col gap-3 sm:flex-row">
               {field('名称', 'label', { placeholder: '如：生产主用 / 硅基流动' })}
-              {field('模型标识', 'model', { placeholder: modelPlaceholder, mono: true })}
+              {field('模型标识（选填）', 'model', {
+                placeholder: modelPlaceholder,
+                mono: true,
+                hint: '若配置了该模型标识，发送请求时将作为 model 参数传递给 API；留空则不携带（部分 API 不需要该配置）',
+              })}
             </div>
             <div className="mt-3 flex flex-col gap-3 sm:flex-row">
               {field('API 地址', 'base_url', { placeholder: 'https://api.siliconflow.cn/v1', mono: true })}

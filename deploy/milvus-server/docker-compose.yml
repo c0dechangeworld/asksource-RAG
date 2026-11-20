@@ -8,17 +8,19 @@
 #   3) 4G 内存是官方下限，务必先加 swap（防 OOM kill）：
 #        fallocate -l 4G /swapfile && chmod 600 /swapfile && mkswap /swapfile && swapon /swapfile
 #        echo '/swapfile none swap sw 0 0' >> /etc/fstab
-#   4) docker compose up -d，验证：curl -f http://<内网IP>:19530/ 或看三容器 healthy 后日志稳定
+#   4) docker compose up -d，验证：curl -f http://<内网IP>:19530/ 或看三容器 healthy 后日志稳定；
+#      需要图形界面时按需拉起 Attu：docker compose --profile attu up -d（见 deploy/README.md 11.6）
 #   5) 应用机根 .env 切：MILVUS_URI=http://<本国内网IP>:19530（开了认证再填 MILVUS_TOKEN）
-# 版本线说明：milvus 锁 2.6.x（production-safe 线，与 pymilvus>=2.5,<3.0 同代）；
+# 版本线说明：milvus 锁 2.5.x（v2.5.27，2C4G 上成熟稳定、资源占用低，与 pymilvus>=2.5,<3.0 同代）；
+#   v2.6.x 亦可正常跑（曾遇到的崩溃循环真因是 MinIO 凭据两端不一致，非版本问题，见 README 11.5）。
 #   ⚠ 不要升 3.0——2.x→3.0 是断点换代（Storage V3/Woodpecker，写入后不可回滚）。
 # ============================================================================
 
 services:
   milvus:
-    # 版本线：2C4G 轻量机锁 2.5.x（成熟稳定、资源占用低）。2.6.x 引入新 Streaming Node/Woodpecker
-    # WAL 架构，在小内存单机上易触发 streaming node 启动失败→崩溃重启循环（no available streaming node），
-    # 故此处降回 v2.5.27。与 pymilvus>=2.5,<3.0 同代兼容；升级 2.5→2.6 前需先扩内存再按官方升级序走。
+    # 版本线：2C4G 轻量机锁 2.5.x（成熟稳定、资源占用低，与 pymilvus>=2.5,<3.0 同代兼容）。
+    # v2.6.x 同样可跑（此前一次崩溃循环真因是下方 MinIO 凭据未对齐，非版本问题，见 README 11.5）；
+    # 需要 2.6 特性时可切回，升级 2.5→2.6 前先扩内存再按官方升级序走。
     image: milvusdb/milvus:v2.5.27
     container_name: asr_milvus
     restart: unless-stopped
@@ -68,6 +70,26 @@ services:
     volumes:
       - ./data/minio:/minio_data
     command: minio server /minio_data   # 9001 控制台不开启，省内存；排查时临时加 --console-address
+    networks: [milvusnet]
+
+  # ---------------- Attu 可视化管理（profile 隔离，默认不启动）----------------
+  # 需要时才拉起：docker compose --profile attu up -d   （占用约 128M 内存）
+  # 用完关掉：       docker compose stop attu && docker compose --profile attu down
+  # 访问：本机 SSH 隧道 `ssh -L 3000:localhost:3000 <本机遇址>` 后开 http://localhost:3000，
+  #   URI 填 http://milvus:19530（容器内网），用户名/密码留空（当前未开鉴权）。
+  # ⚠ 安全：3000 是裸 Web 管理面板且 Milvus 无鉴权，切勿在安全组对公网放行 3000，只看 SSH 隧道/内网；
+  #   Attu 版本贴合 milvus 2.5 线（v2.5.12）；milvus 升 2.6 时同步换 zilliz/attu:v2.6.x。
+  attu:
+    image: zilliz/attu:v2.5.12
+    container_name: asr_attu
+    profiles: ["attu"]
+    restart: unless-stopped
+    mem_limit: 128m
+    environment:
+      MILVUS_URI: http://milvus:19530
+    ports:
+      - "3000:3000"
+    depends_on: [milvus]
     networks: [milvusnet]
 
 networks:

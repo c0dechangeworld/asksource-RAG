@@ -79,7 +79,19 @@ class DocumentOut(BaseModel):
     file_size: int
     file_hash: str
     status: str
+    failed_step: str | None = Field(
+        default=None, description="失败阶段 parsing/chunking/embedding（仅 status=failed 有意义；null=旧行未记录）"
+    )
     error_message: str | None
     chunk_count: int
     create_time: datetime
     update_time: datetime
+
+
+class PageDocumentOut(BaseModel):
+    """库内文档分页信封：前端翻页需要 total，裸列表无法支撑页码计算。"""
+
+    items: list[DocumentOut]
+    total: int
+    page: int
+    page_size: int

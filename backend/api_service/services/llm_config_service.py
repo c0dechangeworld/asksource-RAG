@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import httpx
 
+from common.core.openai_urls import chat_url as _chat_url  # noqa: F401  (再导出：旧引用仍可用)
 from common.services.endpoint_config_service import (  # noqa: F401  (VALIDATE_TIMEOUT 再导出兼容旧引用)
     VALIDATE_TIMEOUT,
     EndpointConfigService,
@@ -24,27 +25,18 @@ ENDPOINT_PREFIX = "llm_endpoint:"
 DEFAULT_KEY = "llm_default"
 
 
-def _chat_url(base_url: str) -> str:
-    """把用户输入的 API 地址拼成 OpenAI 兼容 chat 端点。
-
-    容忍三种填法：https://x/v1、https://x/v1/、甚至手滑贴全了 /chat/completions。
-    """
-    b = base_url.strip().rstrip("/")
-    if b.endswith("/chat/completions"):
-        return b
-    return f"{b}/chat/completions"
-
-
 async def validate_chat_endpoint(*, base_url: str, model: str, api_key: str) -> None:
     """实发最小 chat 验证端点可用性；不通抛 SystemSettingError(400)。"""
     if not base_url.startswith(("http://", "https://")):
         raise SystemSettingError("API 地址必须以 http:// 或 https:// 开头", 422)
-    payload = {
-        "model": model,
+    payload: dict = {
         "messages": [{"role": "user", "content": "ping"}],
         "max_tokens": 1,
         "stream": False,
     }
+    # model 选填（部分代理/自建端点不需模型名）：填了才带入请求体
+    if model:
+        payload["model"] = model
     try:
         async with httpx.AsyncClient(timeout=VALIDATE_TIMEOUT) as client:
             resp = await client.post(

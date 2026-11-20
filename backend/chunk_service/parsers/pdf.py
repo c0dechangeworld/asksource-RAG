@@ -775,7 +775,8 @@ class PdfParser(DocumentParser):
     """pdf → ParsedDocument（blocks 带真实物理页码 + 内容图分级漏斗）。
 
     注入面（全部可选，装配侧按能力给）：
-    - scan_extractor（VisionExtractor）：LLM 视觉，供应商定了之后注入；驱动 ②整页路由 与 ⑦升级；
+    - scan_extractor（VisionExtractor）：LLM 视觉，由装配侧经 get_parser(scan_extractor=...) 注入
+      （实现体在 vector，chunk 走内部 REST，见 chunk_service/vision.py）；驱动 ②整页路由 与 ⑦升级；
     - ocr_engine（OcrEngine）：本地 OCR，get_parser("pdf") 经 chunk_service.ocr.get_ocr() 自动注入
       （未安装/关闭为 None，行为退化为无 ⑥）；
     - vlm_min_chars：⑦ 的字数阈值，默认取 settings.vlm_trigger_min_chars。

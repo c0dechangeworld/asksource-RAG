@@ -1,16 +1,19 @@
 /**
  * 顶部横栏：品牌徽标即折叠钮(ChatGPT 左上角同形) · 字标 · 全局搜索(占位) · 通知(占位) · 用户区。
- * 骨架对游客开放（对话页），游客态右上角直给"登录 / 免费注册"双按钮，登录后换成头像下拉。
+ * 骨架对游客开放（对话页），游客态右上角直给"登录 / 免费注册"双按钮（登录弹全局弹窗），登录后换成头像下拉。
  */
 import { useEffect, useRef, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { getToken, logout } from '@/lib/auth'
+import { openLoginModal } from '@/lib/authModal'
 
 interface Props {
   onToggleSidebar: () => void
+  /** 会话栏只在对话页存在；别的页面这颗 Logo 的语义就从「切换侧栏」换成「去对话并展开列表」 */
+  sidebarVisible: boolean
 }
 
-export default function TopBar({ onToggleSidebar }: Props) {
+export default function TopBar({ onToggleSidebar, sidebarVisible }: Props) {
   const navigate = useNavigate()
   const token = getToken()
   const [menuOpen, setMenuOpen] = useState(false)
@@ -42,8 +45,8 @@ export default function TopBar({ onToggleSidebar }: Props) {
       <button
         type="button"
         onClick={onToggleSidebar}
-        aria-label="切换侧栏"
-        title="切换侧栏"
+        aria-label={sidebarVisible ? '切换侧栏' : '回到对话'}
+        title={sidebarVisible ? '切换侧栏' : '回到对话'}
         className="grid h-7 w-7 shrink-0 place-items-center rounded-full bg-black text-sm font-bold text-white transition hover:opacity-80 active:scale-[.96]"
       >
         A
@@ -165,12 +168,14 @@ export default function TopBar({ onToggleSidebar }: Props) {
           </div>
         ) : (
           <div className="flex items-center gap-3">
-            <Link
-              to="/login"
+            {/* 登录改为全局弹窗（ChatGPT 式），不再跳独立页 */}
+            <button
+              type="button"
+              onClick={openLoginModal}
               className="rounded-lg border border-gray-300 bg-white px-5 py-2 text-base font-medium text-gray-700 transition hover:border-gray-400 hover:bg-gray-50 hover:text-gray-900"
             >
               登录
-            </Link>
+            </button>
             <Link
               to="/register"
               className="rounded-lg bg-gray-900 px-5 py-2 text-base font-medium text-white shadow-sm transition hover:bg-black active:scale-[.99]"

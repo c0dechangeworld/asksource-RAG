@@ -131,7 +131,16 @@ services:
       UPLOAD_DIR: ${UPLOAD_DIR:-/app/data/uploads}
       # ---- 本地 OCR ---- 模型常驻 ~300MB 现在只占本服务配额（拆分前它跟 API 挤同一份 1g）
       OCR_ENABLED: ${OCR_ENABLED:-true}
+      OCR_MIN_CONFIDENCE: ${OCR_MIN_CONFIDENCE:-0.5}
+      # ---- VLM 升级闸门与跨服务转写 ---- 转写的实现体在 vector（凭据在那侧），本服务只问
+      # “配了没”再把图递过去。CALL_TIMEOUT 必须大于对端的 TIMEOUT×次数＋退避总和，
+      # 否则就是“这边报超时、那边付费调用已发出去”：账单照付、结果丢掉、重摄再付一遍。
+      VLM_TRIGGER_MIN_CHARS: ${VLM_TRIGGER_MIN_CHARS:-100}
+      VLM_CALL_TIMEOUT_SECONDS: ${VLM_CALL_TIMEOUT_SECONDS:-240}
       # ---- 切分策略 ---- 只影响切片产出，跟着本服务走
+      # 切片预算（字符数）：只作用于此后新切/重切的文档，旧行靠 bump INGEST_PIPELINE_VERSION 才会重做
+      CHUNK_SIZE: ${CHUNK_SIZE:-1500}
+      CHUNK_OVERLAP: ${CHUNK_OVERLAP:-200}       # 只用在超长单块的回退切片；上限是预算一半
       SPLIT_MIN_CHUNK_RATIO: ${SPLIT_MIN_CHUNK_RATIO:-0.3}
       SPLIT_MIN_CHUNK_RATIO_OVERRIDES: '${SPLIT_MIN_CHUNK_RATIO_OVERRIDES:-{"pptx": 0.0}}'
       # ---- 摄取内存闸门 ---- 信号量是进程级的：本服务保持 1 worker × 1 大文档最稳
@@ -185,6 +194,13 @@ services:
       RETRIEVAL_TOP_K: ${RETRIEVAL_TOP_K:-5}                  # 默认召回条数
       RETRIEVAL_CANDIDATE_K: ${RETRIEVAL_CANDIDATE_K:-30}     # dense/BM25 各自的候选集
       RETRIEVAL_RRF_K: ${RETRIEVAL_RRF_K:-60}                 # RRF 平滑常数
+      # ---- VLM 视觉转写 ---- 本服务是凭据侧也是出口侧（chunk 经内部 REST 递图过来）；
+      # 不列就是死变量。下面四个与 chunk-svc 的 VLM_CALL_TIMEOUT_SECONDS 成对，理由见那边注释。
+      VLM_TIMEOUT_SECONDS: ${VLM_TIMEOUT_SECONDS:-60}         # 单次请求（与超管校验侧同口径）
+      VLM_RETRY_MAX_ATTEMPTS: ${VLM_RETRY_MAX_ATTEMPTS:-3}    # 含首次；1=关重试
+      VLM_RETRY_BASE_DELAY: ${VLM_RETRY_BASE_DELAY:-2.0}      # 指数退避基数 + full jitter
+      VLM_RETRY_MAX_DELAY: ${VLM_RETRY_MAX_DELAY:-30}         # 单次等待封顶，也封顶 Retry-After
+      VLM_MAX_OUTPUT_TOKENS: ${VLM_MAX_OUTPUT_TOKENS:-4096}   # 被它切断会显式报错，不返半页
       INTERNAL_API_TOKEN: ${INTERNAL_API_TOKEN:?必须在 .env 设置 INTERNAL_API_TOKEN}
     volumes:
       - ./logs/vector:/app/logs

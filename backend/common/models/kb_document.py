@@ -77,6 +77,13 @@ class KbDocument(Base, PrimaryKeyMixin, TimestampMixin, AuditMixin):
         String(16), server_default=DocStatus.PENDING, nullable=False,
         comment="处理状态：pending/parsing/chunking/chunked/embedding/ready/failed",
     )
+    # 失败发生在哪一段：failed 时 status 已被改写，光靠 status+error_message 回放不出阶段，
+    # 前端原先只能拿 chunk_count 猜（切分段失败会被误报成解析失败）。这里由失败现场显式记下。
+    # 可空即安全默认：NULL = 不知道（历史行、以及本就不属于三段流水线的失败），读方需自行降级。
+    failed_step: Mapped[str | None] = mapped_column(
+        String(16), nullable=True,
+        comment="失败阶段：parsing/chunking/embedding（仅 status=failed 时有意义；NULL=未记录）",
+    )
     error_message: Mapped[str | None] = mapped_column(
         String(512), nullable=True, comment="失败原因(状态为 failed 时展示给用户)"
     )

@@ -130,9 +130,13 @@ class KnowledgeService:
         await self._remove_files(keys)
 
     # ==================== 文档 ====================
-    async def list_documents(self, *, user: User, kb_id: int) -> list[KbDocument]:
+    async def list_documents(
+        self, *, user: User, kb_id: int, page: int = 1, page_size: int = 20
+    ) -> tuple[list[KbDocument], int]:
+        """分页列表：返回 (当页行, 库内总数)，总数供前端算页数。"""
         await self._get_owned_kb(user, kb_id)
-        return await self.docs.list_by_kb(kb_id)
+        rows = await self.docs.page_by_kb(kb_id, offset=(page - 1) * page_size, limit=page_size)
+        return rows, await self.docs.count_by_kb(kb_id)
 
     async def upload_document(
         self,
@@ -272,6 +276,8 @@ class KnowledgeService:
         """登记时置处理流水线起点。"""
         doc.status = DocStatus.PENDING
         doc.error_message = None
+        # 与 error_message 同进同退：两个失败字段是一套，只清一个就会流出“有原因没阶段”这种半截现场
+        doc.failed_step = None
         doc.chunk_count = 0
 
     @staticmethod

@@ -10,7 +10,7 @@ import logging
 from pathlib import PurePosixPath
 from typing import Annotated
 
-from fastapi import APIRouter, BackgroundTasks, File, Form, HTTPException, UploadFile, status
+from fastapi import APIRouter, BackgroundTasks, File, Form, HTTPException, Query, UploadFile, status
 
 from api_service.deps import CurrentUser, DBSession
 from common.core import ingest_client
@@ -23,6 +23,7 @@ from common.schemas.knowledge import (
     KnowledgeBaseCreate,
     KnowledgeBaseOut,
     KnowledgeBaseUpdate,
+    PageDocumentOut,
 )
 from common.schemas.token import MessageOut
 from api_service.services.kb_service import KbError, KnowledgeService
@@ -151,16 +152,29 @@ async def delete_kb(kb_id: int, background_tasks: BackgroundTasks, session: DBSe
 # ==================== 文档 ====================
 @router.get(
     "/bases/{kb_id}/documents",
-    response_model=list[DocumentOut],
-    summary="库内文档列表",
+    response_model=PageDocumentOut,
+    summary="库内文档列表（分页：按创建时间倒序）",
 )
-async def list_documents(kb_id: int, session: DBSession, current_user: CurrentUser):
+async def list_documents(
+    kb_id: int,
+    session: DBSession,
+    current_user: CurrentUser,
+    page: Annotated[int, Query(ge=1, description="页码，从 1 开始")] = 1,
+    page_size: Annotated[int, Query(ge=1, le=100, description="每页条数")] = 20,
+):
     service = get_kb_service(session)
     try:
-        docs = await service.list_documents(user=current_user, kb_id=kb_id)
+        docs, total = await service.list_documents(
+            user=current_user, kb_id=kb_id, page=page, page_size=page_size
+        )
     except KbError as exc:
         raise _to_http(exc) from exc
-    return [DocumentOut.model_validate(d) for d in docs]
+    return PageDocumentOut(
+        items=[DocumentOut.model_validate(d) for d in docs],
+        total=total,
+        page=page,
+        page_size=page_size,
+    )
 
 
 @router.post(

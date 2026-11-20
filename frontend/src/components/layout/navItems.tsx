@@ -67,3 +67,9 @@ export const NAV_ITEMS: NavItem[] = [
   { to: '/history', label: '历史', icon: HistoryIcon },
   { to: '/settings', label: '设置', icon: SettingsIcon },
 ]
+
+/**
+ * 窄条态（w-14）图标下方的文字样式：仍用完整标签而不做缩写——两个汉字在 56px 里也偏挤，
+ * 缩写反而歧义（"知"/"历"不成词），所以保留原标签 + truncate 兜底。
+ */
+export const ICON_ONLY_LABEL = 'w-12 truncate text-center text-[9px] leading-none'

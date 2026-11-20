@@ -1,15 +1,18 @@
-"""命名端点清单的通用底座：嵌入/LLM/重排序各服务域共享的 CRUD + "选一"机制。
+"""命名端点清单的通用底座：嵌入/LLM/重排序/VLM 各服务域共享的 CRUD + "选一"机制。
 
-配置域同构（设计决策 2026-11"配置域统一"）：每条配置 = label + base_url + model +
+配置域同构（设计决策 2026-11"配置域统一"）：每条配置 = label + base_url + model（选填）+
 api_key 自由登记，可存多条，但同时只有一条被"选用"（default/active 指针）——
+model 留空时各域实发请求均不携带 model 字段（部分代理/自建 API 不需该配置）；
 差异只剩校验方式与附带字段，由子类的 validate() 钩子表达：
 - LLM：实发最小 chat，无附带字段；
 - 嵌入：实发最小 embeddings，返回 {"dim": 实测维度} 随包落库（注册表退役后，
   维度事实源就是端点自己校验那次的返回值）；
-- 重排序：实发最小 rerank，无附带字段（消费链路待检索侧接线）。
+- 重排序：实发最小 rerank，无附带字段（消费链路待检索侧接线）；
+- VLM：实发最小带图 chat（验图文输入链路），无附带字段（消费链路在 vector 侧：
+  OpenAICompatVisionExtractor，chunk 经 /vector/v1/vision/* 用它）。
 
 存储形态：一条配置整包 Fernet 密文存一行（key 命名空间按服务分域：
-llm_endpoint:<id> / embedding_endpoint:<id> / rerank_endpoint:<id>，
+llm_endpoint:<id> / embedding_endpoint:<id> / rerank_endpoint:<id> / vlm_endpoint:<id>，
 与旧的 embedding_api_key:* 互不串域）。
 选用位刻意不用端点前缀（防被 list_by_prefix 误列为一条端点），存加密裸 id。
 
@@ -206,3 +209,18 @@ class EndpointConfigService:
                 return {"id": eid, **data}
         eid, data = rows[0]  # 选用位缺失/悬空：回退最早一条
         return {"id": eid, **data}
+
+    async def has_any_endpoint(self) -> bool:
+        """本域登记过至少一条端点？**只看行在不在，不解密**。
+
+        与 get_active_endpoint 分写而不是“拿它回不回 None 当存在性”：后者要跳进
+        decrypt_secret，而 chunk 服务恰好没有这个能力（镜像不装 cryptography、不注入
+        SECRET_KEY，见 chunk_service/requirements.txt 与 .env.example 的那段注释）。
+        装配层只需要“有没有人配过 VLM”来决定注不注入提取器，密文能不能解开是消费方
+        （vector）到时候真正去解那一下才该报的事——在这里把它提前成“没有”，等于把
+        SECRET_KEY 变更这类配置事故藏起来。
+
+        也不顺带看选用位：选用位悬空时 get_active_endpoint 会回退最早一条，那边可用而这里
+        多筛一道只会把可用误判成不可用。
+        """
+        return bool(await self._repo.list_by_prefix(self.prefix))

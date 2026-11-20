@@ -15,8 +15,9 @@ class EndpointCreate(BaseModel):
 
     label: str = Field(..., min_length=1, max_length=64)
     base_url: str = Field(..., min_length=8, max_length=512)
-    # model 上限 64：嵌入端点的 model 会固化进 kb.embedding_model（列宽 64）
-    model: str = Field(..., min_length=1, max_length=64)
+    # model 选填：部分 API 不需要模型名（如自建/代理端点），留空则请求体不携带 model 字段；
+    # 上限 64：嵌入端点的 model 会固化进 kb.embedding_model（列宽 64）
+    model: str = Field(default="", max_length=64)
     api_key: str = Field(..., min_length=8, max_length=512)
 
 
@@ -25,7 +26,7 @@ class EndpointUpdate(BaseModel):
 
     label: str = Field(..., min_length=1, max_length=64)
     base_url: str = Field(..., min_length=8, max_length=512)
-    model: str = Field(..., min_length=1, max_length=64)
+    model: str = Field(default="", max_length=64)
     api_key: str | None = Field(default=None, max_length=512)
 
 

@@ -45,6 +45,8 @@ from common.models.kb_document import DocStatus, KbDocument
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable
 
+    from common.core.ingest_contract import VisionExtractor
+
 logger = logging.getLogger(__name__)
 
 # 旧版 Office 二进制格式 → 对应的 OOXML 新格式；解析库（python-docx/pptx/openpyxl）只吃 OOXML，
@@ -52,13 +54,19 @@ logger = logging.getLogger(__name__)
 _LEGACY_CONVERSION_HINTS: dict[str, str] = {"ppt": "pptx", "doc": "docx", "xls": "xlsx"}
 
 
-def get_parser(file_type: str) -> DocumentParser:
+def get_parser(
+    file_type: str, *, scan_extractor: VisionExtractor | None = None
+) -> DocumentParser:
     """按文件类型返回解析器实例（docx/pptx/xlsx/md/txt/csv/tsv/html/json/...）。未注册类型抛错。
 
     旧版 ppt/doc/xls 抛 LegacyFormatError，消息中提示转换为对应新格式；
     其余未注册类型由注册表抛 ValueError。
     注册表与具体解析器实现落在 chunk_service/parsers；此处延迟委托，既约定装配入口，
     又避免注册表与编排层在载入期相互 import（同包内也不允许载入期成环）。
+
+    scan_extractor 只在 pdf 上有意义，但它**不能在本函数里就地取**：判据要发一次跨服务
+    HTTP（异步），而本委托是同步的——同步签名正是测试与各调用方依赖的那个缝。于是
+    视觉能力的判定留在作业入口（_run_chunk_with_session），这里只做透传。
     """
     target = _LEGACY_CONVERSION_HINTS.get(file_type.lower())
     if target is not None:
@@ -68,7 +76,7 @@ def get_parser(file_type: str) -> DocumentParser:
 
     from chunk_service.parsers import get_parser as _impl
 
-    return _impl(file_type)
+    return _impl(file_type, scan_extractor=scan_extractor)
 
 
 def get_splitter(
@@ -103,20 +111,24 @@ class ChunkProcessor(PipelineBase):
         parser: DocumentParser,
         splitter: TextSplitter,
         on_chunks_ready: "Callable[[int, bool], Awaitable[None]] | None" = None,
-        chunk_size: int = 800,
-        chunk_overlap: int = 100,
+        chunk_size: int | None = None,
+        chunk_overlap: int | None = None,
     ) -> None:
         super().__init__(session)
         self.parser = parser
         self.splitter = splitter
         # (document_id, purge_vectors) -> 已触发；None = 没配下游，就地收尾
         self.on_chunks_ready = on_chunks_ready
+        # 预算真值只在 Settings 一处（稳定项不进 .env，同 min_chunk_ratio 的 None=读 Settings 惯例）：
+        # 这里不留字面量默认值，否则就是同一个旋钮维护两处，改一处忘另一处的开始。
         # 配置事故地板（对齐 chunk_markdown 入口护栏）：真实文档里过小的预算几乎必然是
         # 误配，与其放大成千块碎片白耗 embedding，不如收敛到下限；overlap 超过半预算
         # 会让窗口推进退化（切片几乎不前进）。门槛放编排层而非切分器 split()：split 是
         # 纯函数，单测用小预算驱动装箱是合法用法。
-        self._chunk_size = max(100, int(chunk_size))
-        self._chunk_overlap = max(0, min(int(chunk_overlap), self._chunk_size // 2))
+        size = settings.chunk_size if chunk_size is None else chunk_size
+        overlap = settings.chunk_overlap if chunk_overlap is None else chunk_overlap
+        self._chunk_size = max(100, int(size))
+        self._chunk_overlap = max(0, min(int(overlap), self._chunk_size // 2))
 
     async def run(self, *, document_id: int) -> None:
         """跑完本服务的这一段（status 停在 chunked，由 vector 服务接手推到 ready）。"""
@@ -129,6 +141,10 @@ class ChunkProcessor(PipelineBase):
             return
 
         try:
+            # 失败阶段靠本地变量逐段标，不拿 doc.status 当真相：检查点一的提交里
+            # status 已被赋成 chunked（停点、不在在途集），拿它去推就会把“切分段落盘失败”
+            # 误报成阶段未知；而复用分支连 parsing 都没进过，更不该被报成解析失败
+            stage: DocStatus | None = None
             if await self._reusable(doc):
                 logger.info(
                     "切分跳过：doc=%s 指纹一致且切片已在库（%d 行），只补向量",
@@ -140,11 +156,13 @@ class ChunkProcessor(PipelineBase):
                 # 取法：二进制库按路径增量读盘、文本类嗅编码直读 str；体积上限仍由
                 # settings.upload_max_bytes 在上传侧兜住（量级随部署配置变，注释不写死数字）
                 purge = True
+                stage = DocStatus.PARSING
                 await self._advance(doc, DocStatus.PARSING)
                 parsed = await self.parser.parse(
                     source=DocumentSource(file_type=doc.file_type, key=doc.file_path)
                 )
                 # ② 切分（纯函数，无 IO）+ 整批落行。空切片也照跑，以清掉重做前残留的旧行
+                stage = DocStatus.CHUNKING
                 await self._advance(doc, DocStatus.CHUNKING)
                 drafts = self.splitter.split(
                     parsed, chunk_size=self._chunk_size, chunk_overlap=self._chunk_overlap
@@ -166,10 +184,12 @@ class ChunkProcessor(PipelineBase):
                 doc.status = DocStatus.CHUNKED
                 await self._session.commit()  # 检查点一：行 + 行数 + 指纹 + 停点，四样一起成立
                 logger.info("切分完成：doc=%s chunks=%d", document_id, len(drafts))
+            # 交接这一段（唤醒对端、无下游时就地收尾）属于向量段：再报错不能记回切分头上
+            stage = DocStatus.EMBEDDING
             await self._handoff(doc, purge=purge)
         except Exception as exc:  # noqa: BLE001 - 任何异常都归置 failed，绝不穿抛
             logger.exception("切分失败：doc=%s", document_id)
-            await self._mark_failed(doc, exc)
+            await self._mark_failed(doc, exc, step=stage)
 
     async def _reusable(self, doc: KbDocument) -> bool:
         """上一轮的切片能否直接复用（能则本轮不解析不切分）。
@@ -198,6 +218,7 @@ class ChunkProcessor(PipelineBase):
         刻意不为此引入队列或扫尾循环，那是当前量级不值的一笔钱（见模块注释）。
         """
         doc.error_message = None
+        doc.failed_step = None
         if self.on_chunks_ready is None:
             # 没配下游（单服务开发链路 / 未部 vector 服务）：等价于拆分前的降级语义，
             # 绝不能让文档卡在 chunked 没人推
@@ -211,12 +232,15 @@ class ChunkProcessor(PipelineBase):
             await self.on_chunks_ready(doc.id, purge)
         except Exception as exc:  # noqa: BLE001 - 触发失败必须落到用户看得见的地方
             logger.exception("触发向量化服务失败：doc=%s", doc.id)
+            # 阶段得显式递 embedding：此刻 status 已停在 chunked，_mark_failed 从状态里推不出来，
+            # 不递就会把“切片已成、只是没唤醒”这一类（用户最该看清楚重摄不重付）降级成阶段未知
             await self._mark_failed(
                 doc,
                 HandoffError(
                     f"切片已完成（{doc.chunk_count} 片），但向量化未能启动：{exc}；"
                     "重新摄取只会补向量，不会重新解析切分"
                 ),
+                step=DocStatus.EMBEDDING,
             )
             return
         logger.info(
@@ -296,6 +320,7 @@ async def run_chunk_pipeline(document_id: int, *, session: AsyncSession | None =
 
 async def _run_chunk_with_session(session: AsyncSession, document_id: int) -> None:
     """装配 ①② 两个适配器并驱动一次切分。装配失败（未注册类型等）也置 failed 让用户可见。"""
+    from chunk_service.vision import get_vision_extractor
     from common.core.ingest_client import vector_trigger
     from common.repositories.kb_repo import KbDocumentRepository
 
@@ -305,18 +330,27 @@ async def _run_chunk_with_session(session: AsyncSession, document_id: int) -> No
         return
 
     try:
-        parser = get_parser(doc.file_type)
+        # 视觉提取器只对 pdf 问一句：其余格式在解析阶段没有位图来源，而那一句是一次真实的
+        # HTTP——让 vector 的抖动去失败一篇 txt 摄取是凭空新增的耦合。判定本身（注不注入）
+        # 在 chunk_service.vision；失败就在下面置 failed，不把它当成“没配”静默降级。
+        scan_extractor = await get_vision_extractor() if doc.file_type == "pdf" else None
+        parser = get_parser(doc.file_type, scan_extractor=scan_extractor)
         # 按文件类型解析切分参数（如 pptx 护栏=0 保逐页溯源）；具体映射表在 Settings
         splitter = get_splitter(file_type=doc.file_type)
     except Exception as exc:  # noqa: BLE001 - 装配期失败对用户可见地落在文档上，而非只进日志
         logger.warning("切分装配失败：doc=%s (%s)", document_id, exc)
         doc.status = DocStatus.FAILED
+        # 解析器/切分器根本没装配起来（旧格式、未注册类型、对端不可达）：失败的必然是解析段
+        doc.failed_step = DocStatus.PARSING.value
         doc.error_message = str(exc)[:_ERROR_MSG_MAX]
         await session.commit()
         return
 
     processor = ChunkProcessor(
-        session, parser=parser, splitter=splitter, on_chunks_ready=vector_trigger()
+        session, parser=parser, splitter=splitter, on_chunks_ready=vector_trigger(),
+        # 切片预算跟着 Settings 走（与上面的 min_chunk_ratio 同一类部署调参项）：显式递一次
+        # 是为了让“Settings → 切分器 split()”这条链路在装配点就能读通，不必追到构造默认值里
+        chunk_size=settings.chunk_size, chunk_overlap=settings.chunk_overlap,
     )
     # 闸门围整条切分作业：解析块流与切片草稿两者共存到落库才释放——那正是峰值所在。
     # 向量侧已不在本进程，这道闸门第一次只兜真正吃内存的那一段

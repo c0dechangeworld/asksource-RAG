@@ -318,6 +318,15 @@ sudo ufw enable
 - **判据**：修好后 `asr_milvus` 稳定 `Up`、`RestartCount=0`、日志出现 `Milvus Proxy ... successfully started`。
 - 注意：该凭据坑与版本无关，2.5.x / 2.6.x 同样中招，别误判成版本问题去升降级。
 
+### 11.6 Attu 可视化管理（profile 隔离，默认不启动）
+
+compose 内置可选服务 `attu`（`zilliz/attu:v2.5.12`，贴合 milvus 2.5 线），不拉起时零内存开销。
+
+- 本机（macOS，`~/milvus-local`）：改过仓库 compose 后先重新 `cp` 一份覆盖，再 `docker compose --profile attu up -d`；浏览器开 `http://localhost:3000`，URI 填 `http://host.docker.internal:19530`（连宿主机映射端口；本地未开鉴权，用户名/密码留空）。
+- 生产服务器（`/opt/milvus-server`）：同样 `docker compose --profile attu up -d`；**只经 SSH 隧道访问**：本机 `ssh -L 3000:localhost:3000 <服务器>` 后开 `http://localhost:3000`，URI 填 `http://milvus:19530`（容器内网名）。安全组不得对公网放行 3000。
+- ⚠ 安全：Attu 是裸 Web 管理面板且当前 Milvus 未开鉴权，任何能访问 3000 的人即可全权操作向量库——仅限 SSH 隧道/内网，用完 `docker compose stop attu` 关掉。
+- 版本：milvus 升 2.6 线时同步换 `zilliz/attu:v2.6.x`。
+
 ### 11.7 混合检索（dense + BM25）
 
 写向量时同一批行会带上一份正文副本，Milvus 服务端据此建 BM25 稀疏索引；查询两路并行、RRF 融合。**只做到召回**：api 侧的对外检索端点与问答接入尚未存在。

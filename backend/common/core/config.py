@@ -6,6 +6,7 @@
 - 只有"不存在安全默认"的字段（连库串）才设成必填，让漏配在 import 期当场炸，而不是静默连错库。
 """
 from functools import lru_cache
+import logging
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +15,8 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # backend/ 目录：以代码位置为锚点，兼容从任意工作目录启动
 BASE_DIR = Path(__file__).resolve().parents[2]
+
+logger = logging.getLogger(__name__)
 
 
 class Settings(BaseSettings):
@@ -77,7 +80,7 @@ class Settings(BaseSettings):
     embedding_retry_max_delay: float = 8.0   # 单次等待封顶（秒）；也封顶上游过大的 Retry-After
     # 单文档内同时 in-flight 的批量请求数：1=串行（一问一答，即历史行为）。>1 走 embedding.py
     # 里长度为 K 的有序窗口——并行发请求，仍按批次顺序交出向量，processor 的检查点/断点续跑契约不变。
-    embedding_concurrency: int = 1
+    embedding_concurrency: int = 10
     # 进程内**所有文档合计**的 in-flight 请求闸门；0=不设闸（退回“在飞文档数 × K”自由竞争）。
     # 为什么单独立一项：vector 服务是每文档一个 background task，文档之间本来没有并发上限，而上游
     # 配额按 API Key 计——把上面的 K 调大就是 文档数×K 一起打进去，429 从偶发变必撞，退避吃光收益。
@@ -90,6 +93,37 @@ class Settings(BaseSettings):
     retrieval_top_k: int = 5           # 送给下游（问答轮）的默认召回数；请求可逐次覆盖
     retrieval_candidate_k: int = 30    # 单路候选集；太小会让 RRF 只看到各自的头部、融合不出信息
     retrieval_rrf_k: int = 60          # RRF 平滑常数（业界默认 60）：越大越不看头部名次的差距
+    # api 侧问答那一跳**专门**计时：vector 端点内部还要发一次 query 嵌入请求，
+    # 沿用 internal_call_timeout_seconds(10s) 会把冷启动的嵌入调用误判成对端挂了。
+    # 触发类调用是毫秒级，检索类是秒级——两者本来就不是一个量级，不该共用一个旋钮。
+    retrieval_call_timeout_seconds: float = 30.0
+
+    # --- 多库召回的跨库加权融合（第二次融合，发生在 chat_service 合并层）---
+    # 第一次融合在各库内部（Milvus RRFRanker 把 dense+BM25 合成一个 score）。
+    # 得分项：该 score 在**库内** min-max 归一到 [0,1]（跨 collection 量级不可比）；
+    # RRF 项：候选在本库列表的名次 r → 1/(retrieval_rrf_k + r)。
+    # 两项加权求和后排序取 top_k；权重和应为 1（不等的只告警不拦，见 _check_fusion_weights）。
+    fusion_score_weight: float = 0.7
+    fusion_rrf_weight: float = 0.3
+
+    # --- 问答（对话接口）---
+    # 送给 LLM 的历史消息条数上限（不含本轮输入）：按条不按轮是为了实现简单，
+    # 代价是开头可能落在半轮的上一条 assistant 回复上——不影响生成，不特地去对齐。
+    chat_context_window: int = 8
+    # 本轮输入长度闸门：它是直接进 prompt 的文本，不设上限就是拿用户的粘贴
+    # 去撞 LLM 上下文窗口（而报出来的是一句看不懂的 400）。
+    chat_max_input_chars: int = 4000
+    # 游客上行历史的硬顶：游客的多轮上下文由前端从 localStorage 带，不夹就是
+    # 一个匿名请求拖着一整本聊天记录进 prompt（本轮不拦限流，先拦住体积）。
+    chat_guest_max_messages: int = 20
+    # --- 生成的瞬时故障重试（旋钮口径对齐 embedding_retry_*，但判据不同）---
+    # 只在**一个 token 都还没吐出来**时重试：半途断流重试会让用户看到重复段落，那比
+    # 失败更难解释，所以宁可报错收尾（已产出的正文照样落库）。
+    # 401/403/404 一类鉴权与配置错误刻意**不**进重试：密钥填错时重试三次只是把十几秒
+    # 的「重试中」糊在一个永远不通的配置上，真正该做的是去设置页改端点。
+    llm_retry_max_attempts: int = 3     # 含首次调用；1=关闭重试
+    llm_retry_base_delay: float = 3.0   # 等待 = base * 2^(n-1)；不做 jitter（embedding 那边是后台批量，抖动有益；这里是人在前台等，抖动只让体感更乱）
+    llm_retry_max_delay: float = 20.0   # 单次等待封顶（秒）
 
     # --- 本地 OCR（PDF 混合页内容图分级漏斗的第一级：全量提取文字 + 为 VLM 计数门控）---
     # rapidocr 未安装时自动降级为无 OCR（内容图退回占位块），见 chunk_service/ocr.get_ocr；
@@ -100,7 +134,30 @@ class Settings(BaseSettings):
     # 字数高 = 表格/截图类“文字在图里”，结构丢失最重，VLM 增量最大；标签级图仅靠 OCR 文字进检索
     vlm_trigger_min_chars: int = 100
 
+    # --- VLM 转写的消费链（实现体在 vector，chunk 经内部 REST 调它；两端超时要成对想）---
+    # 一次调用 = 一张整页/候选图，账单按图计。超时分两层是必须的：沿用
+    # internal_call_timeout_seconds(10s) 会在对端还在等 VL 首 token 时就掐线。
+    vlm_timeout_seconds: float = 60.0       # vector→供应商单次请求（口径对齐校验侧 VL_VALIDATE_TIMEOUT）
+    vlm_retry_max_attempts: int = 3         # 含首次；1=关闭重试。只对 429/5xx/网络错误退避（同嵌入层判据）
+    vlm_retry_base_delay: float = 2.0       # 等待 = base * 2^(n-1) + full jitter；扫描件动辄上百张图，抖动防同步重试峰
+    vlm_retry_max_delay: float = 30.0       # 单次等待封顶，也封顶上游的 Retry-After
+    # 单次转写的输出上限：不留空——留空就是把截断风险交给供应商默认值（不少网关默认 512），
+    # 整页转写被切断是静默的正文缺失。真碰到 finish_reason=length 时 vector 侧显式报错不返半页。
+    vlm_max_output_tokens: int = 4096
+    # chunk→vector 那一跳的天花板：必须**大于** vlm_timeout_seconds ×次数 + 退避总和。
+    # 短了就是“这边报超时、那边其实已经把一次付费调用发出去了”：账单照付、结果丢掉，
+    # 整篇重摄还要再付一遍（解析阶段没有转写缓存，见 docs/ingest-pain-points 挂账清单）
+    vlm_call_timeout_seconds: float = 240.0
+
     # --- 切分策略（HeadingAwareSplitter；取舍详见 chunk_service/splitters/heading_aware 模块注释）---
+    # 切片预算（**字符数**，不是 token）：装箱目标。整块装箱允许超冲到 chunk_size*(1+merge_tolerance
+    # =0.2) 才下刀，所以实得块长上限≈1800；调这个值等于同时平移所有结块阈值（碎块护栏比例×预算）。
+    # 下限夹取不在这里做（刻意不装 validator）：本字段只是真值来源，夹取住在
+    # ChunkProcessor（预算 ≥100、overlap ≤ 预算一半）——那里才知道“误配会切成万块碎片白烧 embedding”
+    chunk_size: int = 1500
+    # 重叠只花在“单个块超预算”的回退切片上（相邻片重叠这么多字符）；常规块之间绝不重叠，
+    # 边界都是天然语义边界，块间重叠只会造近重复向量、挤占 top-k 并翻倍 embedding 账单
+    chunk_overlap: int = 200
     # 碎块护栏：小节正文未占到预算此比例时，遇 section_path 变化不结块、跨标题继续攒。
     # 0.0=关闭（严格“一 chunk 一主题”硬边界）
     split_min_chunk_ratio: float = 0.3
@@ -185,6 +242,21 @@ class Settings(BaseSettings):
         if v and not v.startswith(("http://", "https://")):
             raise ValueError(f"MILVUS_URI 必须是 http(s):// 连接串（Milvus Standalone），收到: {v!r}")
         return v
+
+    @model_validator(mode="after")
+    def _check_fusion_weights(self) -> "Settings":
+        """跨库融合权重和应近 1：不为 1 时排序仍正确（两项都是单调同尺度），只是
+        “得分占几成”这个说法不再成立。运维调旋钮时手滑（比如 0.7/0.7）靠这条
+        在启动日志里显形；刻意只 warn 不 raise——拒启动把配置错升级为服务不可用。
+        """
+        total = self.fusion_score_weight + self.fusion_rrf_weight
+        if abs(total - 1.0) > 1e-6:
+            logger.warning(
+                "跨库融合权重之和不为 1：fusion_score_weight=%s + fusion_rrf_weight=%s = %s；"
+                "排序仍可用，但权重百分比语义不再成立",
+                self.fusion_score_weight, self.fusion_rrf_weight, total,
+            )
+        return self
 
 
 @lru_cache

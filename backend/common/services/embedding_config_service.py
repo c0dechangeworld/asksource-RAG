@@ -17,6 +17,7 @@ from typing import Any
 
 import httpx
 
+from common.core.openai_urls import embeddings_url
 from common.services.endpoint_config_service import VALIDATE_TIMEOUT, EndpointConfigService
 from common.services.system_setting_service import SystemSettingError
 
@@ -25,25 +26,20 @@ ENDPOINT_PREFIX = "embedding_endpoint:"
 DEFAULT_KEY = "embedding_active"
 
 
-def _embeddings_url(base_url: str) -> str:
-    """拼 OpenAI 兼容 embeddings 端点；容忍贴全 /embeddings 的填法。"""
-    b = base_url.strip().rstrip("/")
-    if b.endswith("/embeddings"):
-        return b
-    return f"{b}/embeddings"
-
-
 async def validate_embedding_endpoint(
     *, base_url: str, model: str, api_key: str
 ) -> dict[str, Any]:
     """实发最小 embeddings 验证；返回 {"dim": 实测维度}。不通抛 SystemSettingError(400)。"""
     if not base_url.startswith(("http://", "https://")):
         raise SystemSettingError("API 地址必须以 http:// 或 https:// 开头", 422)
-    payload = {"model": model, "input": ["ping"], "encoding_format": "float"}
+    payload: dict = {"input": ["ping"], "encoding_format": "float"}
+    # model 选填（部分 embeddings 服务不需模型名）：填了才带入请求体
+    if model:
+        payload["model"] = model
     try:
         async with httpx.AsyncClient(timeout=VALIDATE_TIMEOUT) as client:
             resp = await client.post(
-                _embeddings_url(base_url),
+                embeddings_url(base_url),
                 headers={"Authorization": f"Bearer {api_key}"},
                 json=payload,
             )

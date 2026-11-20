@@ -50,6 +50,84 @@ class SearchRequest(BaseModel):
     top_k: int | None = Field(None, ge=1)
 
 
+class VisionExtractRequest(BaseModel):
+    """整页/候选图的转写请求（chunk 侧 RemoteVisionExtractor 的对面）。
+
+    png_b64：标准 base64（无 data: 前缀，前缀是 vector 侧拼进上游请求体的那一段）。
+    max_length 是给 base64 文本长度设的天花板（≈15MB 原图）：它不是为了防外人——这条路
+    已有内部 token——而是防一张异常大的渲染把 384m 的容器顶穿（解码后的字节与
+    json 里的字符串同时存活）。
+    page_no：只用于错误文案与日志定位，不进提示词（见 vector_service/vision 模块注释）。
+    """
+
+    png_b64: str = Field(..., min_length=8, max_length=20_000_000)
+    page_no: int = Field(..., ge=1)
+
+
+@router.get("/vision/status", summary="VLM 端点是否已登记（供 chunk 决定注不注入提取器）")
+async def vision_status() -> dict[str, object]:
+    """存在性查询，**不解密**：把“配了但解不开”留给真正要用的那一次调用去报。
+
+    为什么需要这一跳：PdfParser 在解析开始前就要决定 scan_extractor 注不注入——那个 None
+    直接决定了扫描页是走转写还是抛 ScannedPageError、文字密集的内容图是付费结构化还是停在
+    OCR 占位块（见 chunk_service/parsers/pdf 的漏斗）。而 chunk 镜像没有 cryptography，
+    解不了端点表里的密文，也拿不到这个域的 key 前缀——真值在本服务，就问本服务。
+
+    只看行在不在而不用 get_active_endpoint：后者要跳进 decrypt_secret，把 SECRET_KEY 变更
+    这类配置事故在这里抹平成“没配”，于是扫描件会静默停在占位块路径而不是报错。
+    """
+    from common.core.database import AsyncSessionLocal
+    from common.services.vlm_config_service import VlmConfigService
+
+    async with AsyncSessionLocal() as session:
+        return {"configured": await VlmConfigService(session).has_any_endpoint()}
+
+
+@router.post(
+    "/vision/extract",
+    summary="图片→Markdown（代 chunk 服务发一次带图 chat：本服务持有 VLM 凭据）",
+)
+async def vision_extract(payload: VisionExtractRequest) -> dict[str, object]:
+    """解析侧的视觉转写入口：chunk 不装 cryptography、不读密文，所以由本服务代解代发。
+
+    为什么不做成“整篇图一次传”的批量端点：提取器契约是逐图的（PdfParser 逐页/逐候选 await），
+    而一张 200dpi 整页 PNG 就是 MB 量级——批量等于把 N 张图同时拉进本进程的内存，
+    而本服务的 mem_limit 只有 384m。逐图另外两个好处：单图失败不牵连同篇其余页，
+    以及上游限流时退避只挡住一张。
+
+    错误归类与检索端点同口径：配置态（没选用端点/密文解不开）409，上游不可用 503。
+    两者都不能返 2xx + 空串：空转写与“这页真的没字”在下游不可区分，会静默抹掉一页正文。
+    """
+    import base64
+    import binascii
+
+    from common.core.database import AsyncSessionLocal
+    from vector_service.vision import VisionError, build_extractor_for_use
+
+    try:
+        png = base64.b64decode(payload.png_b64, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise HTTPException(status_code=422, detail=f"png_b64 不是合法 base64：{exc}") from exc
+    if not png:
+        raise HTTPException(status_code=422, detail="png_b64 解码后为空")
+
+    async with AsyncSessionLocal() as session:
+        try:
+            extractor = await build_extractor_for_use(session)
+        except VisionError as exc:
+            # 配置态：重试无用，该去设置页；与“对端现在忙”分开才不会被当成网络问题去查
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+
+    try:
+        md = await extractor.extract_markdown(png=png, page_no=payload.page_no)
+    except VisionError as exc:
+        # 上游/超时/形状异常/输出被截断：都是“现在不行”，不是调用方请求写错了
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)
+        ) from exc
+    return {"page_no": payload.page_no, "markdown": md}
+
+
 @router.post(
     "/documents/{doc_id}/embed",
     status_code=status.HTTP_202_ACCEPTED,

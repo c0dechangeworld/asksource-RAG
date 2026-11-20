@@ -17,6 +17,7 @@ from __future__ import annotations
 import os
 import re
 from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock, Mock
 
 # backend/.env：与 Settings.model_config.env_file 同一锚点（以本文件位置反推，不依赖 cwd）
 _ENV_FILE = Path(__file__).resolve().parents[1] / ".env"
@@ -45,3 +46,34 @@ def _ensure_required_env() -> None:
 
 
 _ensure_required_env()
+
+
+# ==================== AsyncSession 替身（多个用例文件共用）====================
+class _NestedCtx:
+    """`session.begin_nested()` 的替身：BaseRepository.create/flush 拿它包 SAVEPOINT。"""
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+
+def make_db_session() -> MagicMock:
+    """不连库的 AsyncSession：同步方法给 MagicMock、只有 awaitable 的换 AsyncMock。
+
+    不能整只交给 AsyncMock：它连 `scalars()` 与 `add()` 这些同步方法也返回协程，
+    “await execute(...) 再取 .scalars().all()”这条真实调用链会当场断掉，而不 await
+    的 add 会让 side_effect 根本不执行。默认行为配成“查不到行”，没显式桩到的
+    仓储调用就自然回空（list → []、get_by_id → None、next_seq → 1）。
+    """
+    result = MagicMock()
+    result.scalars.return_value.all.return_value = []
+    result.scalar_one_or_none.return_value = None
+    session = MagicMock()
+    session.execute = AsyncMock(return_value=result)
+    session.commit = AsyncMock()
+    session.flush = AsyncMock()
+    session.refresh = AsyncMock()
+    session.begin_nested = Mock(return_value=_NestedCtx())
+    return session

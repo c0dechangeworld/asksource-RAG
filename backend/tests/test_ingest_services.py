@@ -215,6 +215,62 @@ def test_maintenance_noops_when_vector_not_configured(sent, monkeypatch):
     assert sent["requests"] == []
 
 
+# ==================== 发送侧：混合召回（本模块唯一“要拿返回值”的调用）====================
+def test_search_kb_path_body_and_own_timeout(sent, monkeypatch):
+    _configure(monkeypatch)
+    monkeypatch.setattr(settings, "retrieval_call_timeout_seconds", 31.0)
+    sent["handler"] = lambda request: httpx.Response(
+        200, json={"enabled": True, "results": [{"chunk_id": 7, "document_id": 3, "score": 0.03}]}
+    )
+
+    out = asyncio.run(ingest_client.search_kb(9, "备份策略", top_k=30))
+
+    req = sent["requests"][0]
+    assert (req.method, str(req.url)) == ("POST", "http://vector-svc:8002/vector/v1/bases/9/search")
+    assert json.loads(req.content) == {"query": "备份策略", "top_k": 30}
+    # 超时单独给：对端那一跳内部还要发一次 query 嵌入，沿用 10s 受理超时会误杀冷启动
+    assert sent["kwargs"][0]["timeout"].read == 31.0
+    assert out == [{"chunk_id": 7, "document_id": 3, "score": 0.03}]
+
+
+def test_search_kb_omits_top_k_when_not_given(sent, monkeypatch):
+    """不传 top_k 就不写这个字段：让对端用自己的 retrieval_top_k，不在两侧各留一个默认值。"""
+    _configure(monkeypatch)
+    asyncio.run(ingest_client.search_kb(9, "q"))
+    assert json.loads(sent["requests"][0].content) == {"query": "q"}
+
+
+def test_search_kb_layer_disabled_is_empty_not_error(sent, monkeypatch):
+    """向量层未启用时对端报 enabled=false + 空结果：本层就当“没查到”，不抛。"""
+    _configure(monkeypatch)
+    sent["handler"] = lambda request: httpx.Response(200, json={"enabled": False, "results": []})
+    assert asyncio.run(ingest_client.search_kb(9, "q")) == []
+
+
+def test_search_kb_upstream_failure_is_explicit(sent, monkeypatch):
+    """503（嵌入端点坏了/Milvus 查不了）必须报错：吞成空结果就把“检索挂了”伪装成“没查到”。"""
+    _configure(monkeypatch)
+    sent["handler"] = lambda request: httpx.Response(503, text="查询向量化失败")
+    with pytest.raises(ingest_client.IngestServiceError, match="503"):
+        asyncio.run(ingest_client.search_kb(9, "q"))
+
+
+def test_search_kb_without_url_raises_instead_of_noop(sent, monkeypatch):
+    """与几个维护类调用相反：检索没地址必须报错，不然问答会静默变成“无上下文直答”。"""
+    _configure(monkeypatch, vector="")
+    with pytest.raises(ingest_client.IngestServiceError, match="VECTOR_SERVICE_URL"):
+        asyncio.run(ingest_client.search_kb(9, "q"))
+    assert sent["requests"] == []
+
+
+def test_search_kb_rejects_shaped_wrong_payload(sent, monkeypatch):
+    """响应形态不对就是契约破了：宁可报错也不把奇怪结构当候选往下送。"""
+    _configure(monkeypatch)
+    sent["handler"] = lambda request: httpx.Response(200, json={"enabled": True, "results": {"a": 1}})
+    with pytest.raises(ingest_client.IngestServiceError, match="形态不符"):
+        asyncio.run(ingest_client.search_kb(9, "q"))
+
+
 # ==================== 接收侧：内部凭据 ====================
 def _auth_app() -> FastAPI:
     app = FastAPI()
@@ -289,6 +345,10 @@ def test_business_routes_require_token_on_both_services(monkeypatch):
     assert client.delete("/vector/v1/bases/9/collection").status_code == 401
     # 新增的读路径也一样：它经 include_router 统一挂鉴权，不因为“只是查”而豁免
     assert client.post("/vector/v1/bases/9/search", json={"query": "x"}).status_code == 401
+    # 视觉转写那对也不能例外：status 会泄露“配过几个端点”，extract 直接花的是真钱
+    assert client.get("/vector/v1/vision/status").status_code == 401
+    body = {"png_b64": "AAAAAAAA", "page_no": 1}
+    assert client.post("/vector/v1/vision/extract", json=body).status_code == 401
 
 
 # ==================== 接收侧：混合召回端点 ====================

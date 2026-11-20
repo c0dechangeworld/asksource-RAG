@@ -1,7 +1,7 @@
-"""系统设置路由：超管专属的 AI 服务端点配置（嵌入 + LLM + 重排序三域同构）。
+"""系统设置路由：超管专属的 AI 服务端点配置（嵌入 + LLM + 重排序 + VLM 四域同构）。
 
 配置域统一（2026-11）：旧的 per-provider embedding API key 端点（GET/PUT
-/embedding-api-key）随 provider 注册表退役；三域都是"API 地址 + Key + 模型"的
+/embedding-api-key）随 provider 注册表退役；四域都是"API 地址 + Key + 模型"的
 命名端点清单——可存多条，同时只选用一条（PUT /{domain}-active）。
 
 prefix 挂靠 /kb/v1 之下而非新开服务前缀：网关与 Vite 代理按服务前缀（/api/auth、
@@ -26,6 +26,7 @@ from common.schemas.system import (
 from common.services.embedding_config_service import EmbeddingConfigService
 from api_service.services.llm_config_service import LlmConfigService
 from api_service.services.rerank_config_service import RerankConfigService
+from common.services.vlm_config_service import VlmConfigService  # 住在 common：vector 侧也要读（见该模块注释）
 from common.services.system_setting_service import SystemSettingError
 
 router = APIRouter(prefix="/kb/v1/system", tags=["system"])
@@ -266,6 +267,85 @@ async def set_rerank_active(
     payload: ActiveEndpointIn, user: SuperUser, session: DBSession
 ) -> dict[str, str]:
     service = RerankConfigService(session)
+    try:
+        await service.set_default(payload.id, actor_id=user.id, actor_name=user.username)
+    except SystemSettingError as exc:
+        raise _to_http(exc) from exc
+    return {"id": payload.id}
+
+
+# ==================== VLM（视觉模型）端点配置 ====================
+# 消费链：PDF 摄取的 VisionExtractor（vector_service/vision.py 实现，chunk 经内部 REST 用）
+@router.get(
+    "/vlm-endpoints",
+    response_model=list[EndpointOut],
+    summary="VLM 端点清单（key masked，地址/模型明文）",
+)
+async def list_vlm_endpoints(user: SuperUser, session: DBSession) -> list[EndpointOut]:
+    return [EndpointOut(**e) for e in await VlmConfigService(session).list_endpoints()]
+
+
+@router.post(
+    "/vlm-endpoints",
+    status_code=status.HTTP_201_CREATED,
+    summary="新增 VLM 端点（实发最小带图 chat 校验通过才落库；首条自动置选用）",
+)
+async def create_vlm_endpoint(
+    payload: EndpointCreate, user: SuperUser, session: DBSession
+) -> dict[str, str]:
+    service = VlmConfigService(session)
+    try:
+        eid = await service.create(
+            label=payload.label, base_url=payload.base_url, model=payload.model,
+            api_key=payload.api_key, actor_id=user.id, actor_name=user.username,
+        )
+    except SystemSettingError as exc:
+        raise _to_http(exc) from exc
+    return {"id": eid}
+
+
+@router.put(
+    "/vlm-endpoints/{endpoint_id}",
+    summary="更新 VLM 端点（api_key 置空=沿用旧 key；重新校验不过则旧配置原样保留）",
+)
+async def update_vlm_endpoint(
+    endpoint_id: str, payload: EndpointUpdate, user: SuperUser, session: DBSession
+) -> dict[str, str]:
+    service = VlmConfigService(session)
+    try:
+        await service.update(
+            endpoint_id,
+            label=payload.label, base_url=payload.base_url, model=payload.model,
+            api_key=payload.api_key, actor_id=user.id, actor_name=user.username,
+        )
+    except SystemSettingError as exc:
+        raise _to_http(exc) from exc
+    return {"id": endpoint_id}
+
+
+@router.delete(
+    "/vlm-endpoints/{endpoint_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    summary="删除 VLM 端点（删的是选用位则自动顺延）",
+)
+async def delete_vlm_endpoint(
+    endpoint_id: str, user: SuperUser, session: DBSession
+) -> None:
+    service = VlmConfigService(session)
+    try:
+        await service.delete(endpoint_id, actor_id=user.id, actor_name=user.username)
+    except SystemSettingError as exc:
+        raise _to_http(exc) from exc
+
+
+@router.put(
+    "/vlm-active",
+    summary="切换选用的 VLM 端点（PDF 摄取的视觉转写就用这条；未登记则不转写）",
+)
+async def set_vlm_active(
+    payload: ActiveEndpointIn, user: SuperUser, session: DBSession
+) -> dict[str, str]:
+    service = VlmConfigService(session)
     try:
         await service.set_default(payload.id, actor_id=user.id, actor_name=user.username)
     except SystemSettingError as exc:
