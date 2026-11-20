@@ -8,6 +8,8 @@
 牵连，正是拆分要拿的那一半收益。
 
 - 检查点二天然是批级：一批的向量与它的 vector_id 同时提交，崩了只重付那一批；
+- 每一批除了向量还递上切片正文（attach_vectors 的 contents）：混合检索的 BM25 分词住在
+  Milvus 侧，输入列必须与向量同批同序写入（错位不报错，只会让两路召回答非所问）；
 - 但"付了账却没落库"这一格靠探针（indexer.ensure_ready）堵：它排在一切向量层动作之前
   （包括 purge 的清孤儿），向量层整个不可用时停在花钱之前，而不是每篇白嵌一批；
 - purge_vectors 只在上游**真的重切过**时为真，续跑绝不能清（那会销毁已经付过账的批次）；
@@ -115,9 +117,15 @@ class VectorProcessor(PipelineBase):
             await self._advance(doc, DocStatus.EMBEDDING)
             cursor = 0
             async for vectors in self.embedder.embed_batches([content for _, content in todo]):
-                ids = [cid for cid, _ in todo[cursor : cursor + len(vectors)]]
+                # 一个窗口切片同时供 id 与正文：两者必须来自同一批行、同一顺序，
+                # 而“有序交付”是嵌入并发窗口那一轮钉住的契约（错位不会报错，只会静默脏召回）
+                window = todo[cursor : cursor + len(vectors)]
                 await self.indexer.attach_vectors(
-                    kb_id=doc.kb_id, document_id=doc.id, chunk_ids=ids, vectors=vectors
+                    kb_id=doc.kb_id,
+                    document_id=doc.id,
+                    chunk_ids=[cid for cid, _ in window],
+                    vectors=vectors,
+                    contents=[body for _, body in window],
                 )
                 cursor += len(vectors)
                 # 检查点二（批级）：这一批的请求与 vector_id 同时成立，下一轮不再重付
@@ -151,6 +159,31 @@ async def run_vector_pipeline(
             logger.exception("向量化作业异常：doc=%s", document_id)
 
 
+async def build_embedder_for_kb(session: AsyncSession, *, dim: int) -> Embedder:
+    """按该库固化的维度校验并构造当前选用的嵌入端点；装配失败就地抛错。
+
+    摄取与检索必须同源：两边各自读一遍端点就会长出一套“嵌得进去查不出来”的组合（典型
+    是建库后换了不同维度的端点）。维度拦截就那一份文案，两条链路共用。
+    端点配置唯一来源：超管登记并选用的嵌入端点（地址/模型/key 整包 DB 密文解出）。
+    """
+    from common.services.embedding_config_service import EmbeddingConfigService
+
+    ep = await EmbeddingConfigService(session).get_active_endpoint()
+    if ep is None:
+        raise RuntimeError(
+            "未配置嵌入端点：请管理员在“设置 → AI 服务配置”登记并选用后重新摄取"
+        )
+    if ep.get("dim") != dim:
+        # 建库后换错端点（维度不同）在这里显式拦截，而非到首批向量校验才炸
+        raise RuntimeError(
+            f"当前选用的嵌入端点维度（{ep.get('dim')}）与该库固化维度"
+            f"（{dim}）不符，请切换回匹配端点后重新摄取"
+        )
+    return build_embedder(
+        model=ep["model"], dim=dim, base_url=ep["base_url"], api_key=ep["api_key"]
+    )
+
+
 async def _run_vector_with_session(
     session: AsyncSession, document_id: int, purge_vectors: bool
 ) -> None:
@@ -172,24 +205,7 @@ async def _run_vector_with_session(
         # 向量层启用才需要 embedder；未启用降级为“只落行，vector_id NULL”（仍收尾 ready）
         embedder = None
         if vector_store.is_enabled():
-            # 端点配置唯一来源：超管登记并选用的嵌入端点（地址/模型/key 整包 DB 密文解出）
-            from common.services.embedding_config_service import EmbeddingConfigService
-
-            ep = await EmbeddingConfigService(session).get_active_endpoint()
-            if ep is None:
-                raise RuntimeError(
-                    "未配置嵌入端点：请管理员在“设置 → AI 服务配置”登记并选用后重新摄取"
-                )
-            if ep.get("dim") != kb.embedding_dim:
-                # 建库后换错端点（维度不同）在这里显式拦截，而非到首批向量校验才炸
-                raise RuntimeError(
-                    f"当前选用的嵌入端点维度（{ep.get('dim')}）与该库固化维度"
-                    f"（{kb.embedding_dim}）不符，请切换回匹配端点后重新摄取"
-                )
-            embedder = build_embedder(
-                model=ep["model"], dim=kb.embedding_dim,
-                base_url=ep["base_url"], api_key=ep["api_key"],
-            )
+            embedder = await build_embedder_for_kb(session, dim=kb.embedding_dim)
         indexer = MilvusVectorIndexer(session, dim=kb.embedding_dim)
     except Exception as exc:  # noqa: BLE001 - 装配期失败对用户可见地落在文档上，而非只进日志
         logger.warning("向量化装配失败：doc=%s (%s)", document_id, exc)

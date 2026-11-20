@@ -181,6 +181,10 @@ services:
       # 不能像 MILVUS_URI 那样用 :-（空串）——空值会让 pydantic 解 int 直接起不来。
       EMBEDDING_CONCURRENCY: ${EMBEDDING_CONCURRENCY:-1}      # 单文档并行批数；1=串行
       EMBEDDING_MAX_INFLIGHT: ${EMBEDDING_MAX_INFLIGHT:-10}   # 本进程所有文档合计在飞上限；0=不设闸
+      # 混合召回：只被 vector-svc 的检索端点读，同样得列上才透得进来（理由同上）
+      RETRIEVAL_TOP_K: ${RETRIEVAL_TOP_K:-5}                  # 默认召回条数
+      RETRIEVAL_CANDIDATE_K: ${RETRIEVAL_CANDIDATE_K:-30}     # dense/BM25 各自的候选集
+      RETRIEVAL_RRF_K: ${RETRIEVAL_RRF_K:-60}                 # RRF 平滑常数
       INTERNAL_API_TOKEN: ${INTERNAL_API_TOKEN:?必须在 .env 设置 INTERNAL_API_TOKEN}
     volumes:
       - ./logs/vector:/app/logs

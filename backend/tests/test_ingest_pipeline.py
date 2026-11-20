@@ -14,9 +14,10 @@
 - DashScopeEmbedder：分批、按 index 恢复顺序、条数/维度校验、HTTP 错误透出；
   并发窗口（默认串行=现行为；K>1 时并行发、按批次顺序交付）与进程级在飞闸门。
   （provider 注册表与 get_embedder 已退役：端点驱动的构造与装配测试见 test_system_settings）
-- vector_store.upsert_vectors/delete_by_doc：payload 形状、flush、过滤串、未启用 no-op。
+- vector_store.upsert_vectors/delete_by_doc/hybrid_search：payload 形状与正文截断、flush、
+  过滤串、未启用 no-op；collection schema（BM25 Function 绑定）与旧 schema 检出。
 - MilvusVectorIndexer：vector_id 回填=chunk_id、upsert 失败不反向清整篇、只清向量不动行、
-  每个库只 ensure 一次（探针问过之后 attach 直接复用）。
+  每个库只 ensure 一次（探针问过之后 attach 直接复用）、正文与向量同批同序。
 
 跳服务的触发与内部鉴权不在本文件：见 tests/test_ingest_services.py。
 约定同既有测试：不用 pytest-asyncio，asyncio.run 驱动。
@@ -144,10 +145,13 @@ class RecordingIndexer(VectorIndexer):
         self._exc = exc  # attach_vectors 抛：③ 写向量现场
         self.events: list[str] = events if events is not None else []
         self.attach_calls: list[tuple] = []
+        self.attach_contents: list[list[str]] = []
         self.delete_calls: list[tuple] = []
 
-    async def attach_vectors(self, *, kb_id, document_id, chunk_ids, vectors) -> None:
+    async def attach_vectors(self, *, kb_id, document_id, chunk_ids, vectors, contents) -> None:
         self.attach_calls.append((kb_id, document_id, list(chunk_ids), len(vectors)))
+        # 正文单独记一笔：attach_calls 的元组形状被一堆既有用例按字面比着，不为它改一遍
+        self.attach_contents.append(list(contents))
         self.events.append("attach")
         if self._exc:
             raise self._exc
@@ -622,6 +626,7 @@ def test_vector_happy_path_only_missing_rows():
 
     assert emb.texts == [["a"], ["c"]]                # 只嵌缺向量的那两片
     assert idx.attach_calls == [(9, 1, [11], 1), (9, 1, [13], 1)]
+    assert idx.attach_contents == [["a"], ["c"]]      # 正文跟着自己那片走
     assert idx.delete_calls == []                     # 续跑绝不能清旧向量
     assert seen == ["embedding", "embedding", "embedding", "ready"]
     assert doc.status == DocStatus.READY
@@ -647,6 +652,27 @@ def test_vector_checkpoints_commit_per_batch():
         "attach", "commit:embedding",                # 第二批同样一个检查点
         "commit:ready",
     ]
+
+
+def test_each_batch_ships_its_own_contents():
+    """正文与向量同批同序：错位不报错，只会让 BM25 与向量答两个不同的问题。
+
+    拿 batch_size=2 × 四片来钉：cursor 反推窗口时若只取 id 不取正文（或两者错位），
+    单批用例看不出来；只有跨两批才能暴露“第二批拿了第一批的正文”这类 off-by-one。
+    """
+    doc = _ready_doc()
+    idx = RecordingIndexer()
+    p, _ = build_vector_processor(
+        doc,
+        embedder=FakeEmbedder(batch_size=2),
+        indexer=idx,
+        chunks=FakeChunkRepo(todo=[(11, "c0"), (12, "c1"), (13, "c2"), (14, "c3")]),
+    )
+
+    asyncio.run(p.run(document_id=1))
+
+    assert idx.attach_calls == [(9, 1, [11, 12], 2), (9, 1, [13, 14], 2)]
+    assert idx.attach_contents == [["c0", "c1"], ["c2", "c3"]]
 
 
 def test_vector_purge_deletes_orphans_first():
@@ -1399,17 +1425,79 @@ def test_gate_limit_is_whatever_this_loop_saw_first(monkeypatch, caplog):
     assert caplog.text.count("EMBEDDING_MAX_INFLIGHT") == 1   # 告警一次，不逐请求刷
 
 # ==================== vector_store 原语 ====================
+class _FakeSchema:
+    """收集 add_field / add_function 的调用形状：schema 定义是这里唯一要验的产物。"""
+
+    def __init__(self, trace: list) -> None:
+        self.trace = trace
+
+    def add_field(self, name, dtype, **params):
+        self.trace.append(("field", name, dtype, params))
+
+    def add_function(self, function):
+        self.trace.append(("function", function))
+
+
+class _FakeIndexParams:
+    def __init__(self, trace: list) -> None:
+        self.trace = trace
+
+    def add_index(self, field, **params):
+        self.trace.append(("index", field, params))
+
+
+def _describe(*, sparse: bool = True, text: bool = True, dim: int = 4) -> dict:
+    """拼一份 describe_collection 的返回体，可按需拆掉某一列（模拟旧 schema）。"""
+    fields = [
+        {"name": "chunk_id", "type": 5},
+        {"name": vector_store.DENSE_FIELD, "type": 101, "params": {"dim": dim}},
+        {"name": vector_store.DOC_FIELD, "type": 5},
+    ]
+    if text:
+        fields.append({"name": vector_store.TEXT_FIELD, "type": 21})
+    if sparse:
+        fields.append({"name": vector_store.SPARSE_FIELD, "type": 104})
+    return {"fields": fields}
+
+
 class FakeMilvusClient:
     def __init__(self, has: bool = True) -> None:
         self.upserted: list[tuple[str, list[dict]]] = []
         self.flushed: list[str] = []
         self.deleted: list[tuple[str, str]] = []
         self.has = has
+        self.trace: list = []             # schema / 索引的构造轨迹
+        self.created: list[str] = []
+        self.described: dict[str, dict] = {}
+        self.searched: list[dict] = []
+        self.search_hits: list = []       # hybrid_search 的返回（每个查询一组命中）
+        self.search_exc: Exception | None = None
 
     def has_collection(self, name): return self.has
     def upsert(self, name, rows): self.upserted.append((name, rows))
     def flush(self, name): self.flushed.append(name)
     def delete(self, name, filter=None): self.deleted.append((name, filter))
+    def create_schema(self, **kwargs): return _FakeSchema(self.trace)
+    def prepare_index_params(self): return _FakeIndexParams(self.trace)
+    def create_collection(self, name, schema=None, index_params=None): self.created.append(name)
+
+    def describe_collection(self, name):
+        # 故意不做默认值：没摆 schema 就 KeyError，让“忘了给”响在明处而不是静默通过
+        return self.described[name]
+
+    def hybrid_search(self, name, reqs, ranker=None, limit=None, output_fields=None):
+        if self.search_exc:
+            raise self.search_exc
+        self.searched.append(
+            {
+                "name": name,
+                "anns": [(r.anns_field, r.data, r.param, r.limit) for r in reqs],
+                "ranker": ranker.dict() if ranker else None,
+                "limit": limit,
+                "output_fields": list(output_fields or []),
+            }
+        )
+        return self.search_hits
 
 
 @pytest.fixture()
@@ -1422,11 +1510,82 @@ def milvus_env(monkeypatch):
     return client
 
 
+def test_ensure_collection_creates_bm25_hybrid_schema(milvus_env):
+    """新建的 collection 必须自带 BM25 那一套：Function 绑定只能建表时定义，事后补不上。"""
+    from pymilvus import DataType  # 延迟导：不为本文件唯一一处 dtype 比对拉整个 pymilvus 进模块层
+
+    milvus_env.has = False  # 本用例验的是新建路径（已存在则走校验分支）
+    vector_store.ensure_collection(9, 4)
+
+    assert milvus_env.created == ["kb_9"]
+    fields = {t[1]: t for t in milvus_env.trace if t[0] == "field"}
+    assert set(fields) == {
+        "chunk_id", "vector", "doc_id", vector_store.TEXT_FIELD, vector_store.SPARSE_FIELD,
+    }
+    # 正文列：开分析器且分词器是 chinese（standard 对中文等于不切，BM25 会退化到近乎无效）
+    text_params = fields[vector_store.TEXT_FIELD][3]
+    assert text_params["enable_analyzer"] is True
+    assert text_params["analyzer_params"] == {"type": "chinese"}
+    assert text_params["max_length"] == vector_store.TEXT_MAX_BYTES
+    assert fields[vector_store.SPARSE_FIELD][2] == DataType.SPARSE_FLOAT_VECTOR
+    # Function 绑定的两端：输入只有正文列，输出只有稀疏列
+    (fn,) = [t[1] for t in milvus_env.trace if t[0] == "function"]
+    assert fn.input_field_names == [vector_store.TEXT_FIELD]
+    assert fn.output_field_names == [vector_store.SPARSE_FIELD]
+    # 两条索引：稠密走 FLAT/COSINE（量级小，不上 ANN），稀疏走倒排/BM25
+    indexes = {t[1]: t[2] for t in milvus_env.trace if t[0] == "index"}
+    assert indexes["vector"]["metric_type"] == "COSINE"
+    assert indexes[vector_store.SPARSE_FIELD] == {
+        "index_type": "SPARSE_INVERTED_INDEX", "metric_type": "BM25",
+    }
+
+
+def test_ensure_collection_existing_skips_create_but_checks_schema(milvus_env):
+    milvus_env.described["kb_9"] = _describe(dim=4)
+    vector_store.ensure_collection(9, 4)
+    assert milvus_env.created == []  # 已存在就不再建（幂等）
+
+
+@pytest.mark.parametrize(
+    "info,expect",
+    [
+        (_describe(sparse=False, text=False), "sparse_vector"),
+        (_describe(text=False), "content"),
+        (_describe(dim=8), "维度"),
+    ],
+)
+def test_ensure_collection_rejects_stale_schema(milvus_env, info, expect):
+    """老库缺列/维度不符必须报错：静默写进去就是一批检不出来的实体。"""
+    milvus_env.described["kb_9"] = info
+
+    with pytest.raises(vector_store.VectorStoreError) as got:
+        vector_store.ensure_collection(9, 4)
+
+    msg = str(got.value)
+    assert expect in msg
+    # 修复三步必须写进文案（尤其那句 UPDATE）：只说“不匹配”等于把坑留给下一个翻代码的人
+    assert "drop" in msg and "UPDATE kb_chunks SET vector_id = NULL" in msg and "kb_id = 9" in msg
+
+
 def test_upsert_vectors_payload_and_flush(milvus_env):
-    rows = [{"chunk_id": 1, "doc_id": 2, "vector": [0.1, 0.2]}]
+    rows = [{"chunk_id": 1, "doc_id": 2, "vector": [0.1, 0.2], "content": "正文"}]
     vector_store.upsert_vectors(9, rows)
     assert milvus_env.upserted == [("kb_9", rows)]
     assert milvus_env.flushed == ["kb_9"]  # 写后显式 flush，新向量立刻可检
+
+
+def test_upsert_vectors_clips_text_at_byte_limit(milvus_env):
+    """截断住在上游边界之前：Milvus 的 max_length 按字节算，超限是整批拒写。"""
+    long_text = "漢" * (vector_store.TEXT_MAX_BYTES + 10)  # 一字 3 字节
+    vector_store.upsert_vectors(
+        9, [{"chunk_id": 1, "doc_id": 2, "vector": [0.1], "content": long_text}]
+    )
+
+    got = milvus_env.upserted[0][1][0]["content"]
+    assert len(got.encode()) <= vector_store.TEXT_MAX_BYTES
+    # 按字节切不能留下半个码点：errors="ignore" 丢弃残缺尾部，回读不应出替换符
+    assert "\ufffd" not in got
+    assert got == "漢" * (vector_store.TEXT_MAX_BYTES // 3)
 
 
 def test_upsert_vectors_empty_and_disabled_noop(monkeypatch, milvus_env):
@@ -1434,7 +1593,9 @@ def test_upsert_vectors_empty_and_disabled_noop(monkeypatch, milvus_env):
     assert milvus_env.upserted == []
     monkeypatch.setattr(vector_store, "is_enabled", lambda: False)
     monkeypatch.setattr(vector_store, "_client", None)
-    vector_store.upsert_vectors(9, [{"chunk_id": 1, "doc_id": 2, "vector": [0.1]}])  # 不抛即通过
+    vector_store.upsert_vectors(
+        9, [{"chunk_id": 1, "doc_id": 2, "vector": [0.1], "content": "x"}]
+    )  # 不抛即通过
 
 
 def test_delete_by_doc_filter_and_missing_collection(milvus_env):
@@ -1447,7 +1608,7 @@ def test_delete_by_doc_filter_and_missing_collection(milvus_env):
 
 def test_upsert_vectors_replay_hits_same_primary_key(milvus_env):
     """续跑幂等的根：同 chunk_id 重放上走的是 upsert 语义（一次 RPC，不产生重复实体）。"""
-    rows = [{"chunk_id": 1, "doc_id": 2, "vector": [0.1, 0.2]}]
+    rows = [{"chunk_id": 1, "doc_id": 2, "vector": [0.1, 0.2], "content": "正文"}]
     vector_store.upsert_vectors(9, rows)
     vector_store.upsert_vectors(9, rows)
     assert milvus_env.upserted == [("kb_9", rows), ("kb_9", rows)]  # 交给 server 按主键覆盖
@@ -1457,7 +1618,76 @@ def test_upsert_vectors_wraps_error(milvus_env):
     def boom(name, rows): raise RuntimeError("segfault")
     milvus_env.upsert = boom
     with pytest.raises(vector_store.VectorStoreError):
-        vector_store.upsert_vectors(9, [{"chunk_id": 1, "doc_id": 2, "vector": [0.1]}])
+        vector_store.upsert_vectors(
+            9, [{"chunk_id": 1, "doc_id": 2, "vector": [0.1], "content": "x"}]
+        )
+
+
+def test_hybrid_search_sends_text_to_bm25_route(milvus_env):
+    """两路的形状：稠密递向量、稀疏递**原始查询文本**，各自 candidate 条后 RRF 融合。"""
+    milvus_env.search_hits = [[
+        {"chunk_id": 7, "distance": 0.032, "entity": {"doc_id": 3}},
+        {"chunk_id": 9, "distance": 0.016, "entity": {"doc_id": 3}},
+    ]]
+
+    out = vector_store.hybrid_search(
+        9, dense=[0.1, 0.2], query_text="混合召回", k=2, candidate=30, rrf_k=60,
+    )
+
+    (call,) = milvus_env.searched
+    assert call["name"] == "kb_9"
+    dense_req, sparse_req = call["anns"]
+    assert dense_req[0] == vector_store.DENSE_FIELD and dense_req[1] == [[0.1, 0.2]]
+    assert dense_req[2] == {"metric_type": "COSINE"}
+    assert sparse_req[0] == vector_store.SPARSE_FIELD and sparse_req[1] == ["混合召回"]
+    assert sparse_req[2] == {"metric_type": "BM25"}
+    assert dense_req[3] == sparse_req[3] == 30          # 两路各取 candidate 条
+    assert call["ranker"] == {"strategy": "rrf", "params": {"k": 60}}  # strategy 是 pymilvus 的小写常量
+    assert call["limit"] == 2
+    # 不回正文：那份只是索引副本，展示归 MySQL；也不许把 content 拖过网络
+    assert call["output_fields"] == ["doc_id"]
+    assert out == [(7, 3, 0.032), (9, 3, 0.016)]
+
+
+@pytest.mark.parametrize("has", [True, False])
+def test_hybrid_search_empty_when_layer_off_or_collection_missing(monkeypatch, milvus_env, has):
+    """没配向量层、或这库压根没建过 collection：检索就该是空结果而不是报错。"""
+    milvus_env.has = has
+
+    out = vector_store.hybrid_search(
+        9, dense=[0.1], query_text="q", k=5, candidate=30, rrf_k=60,
+    )
+
+    assert out == []
+    if not has:
+        assert milvus_env.searched == []
+    monkeypatch.setattr(vector_store, "is_enabled", lambda: False)
+    monkeypatch.setattr(vector_store, "_client", None)
+    assert vector_store.hybrid_search(
+        9, dense=[0.1], query_text="q", k=5, candidate=30, rrf_k=60,
+    ) == []
+
+
+def test_hybrid_search_wraps_search_failure(milvus_env):
+    """检索现场报错必须包成 VectorStoreError：原始 pymilvus 异常不该透到调用方文案里。"""
+    milvus_env.search_exc = RuntimeError("connection refused")
+
+    with pytest.raises(vector_store.VectorStoreError):
+        vector_store.hybrid_search(
+            9, dense=[0.1], query_text="q", k=5, candidate=30, rrf_k=60,
+        )
+
+
+def test_hybrid_search_unreachable_layer_is_error_not_empty_result(milvus_env):
+    """问不到存在性 = 连不上，不能当成“没建过”静默回空结果（那是把故障伪装成没数据）。"""
+
+    def boom(name): raise RuntimeError("grpc off")
+    milvus_env.has_collection = boom
+
+    with pytest.raises(vector_store.VectorStoreError):
+        vector_store.hybrid_search(
+            9, dense=[0.1], query_text="q", k=5, candidate=30, rrf_k=60,
+        )
 
 
 # ==================== MilvusVectorIndexer（纯向量层）====================
@@ -1494,11 +1724,12 @@ def test_attach_vectors_upserts_and_backfills(monkeypatch):
     indexer, calls, executed, upserted = _indexer_env(monkeypatch)
     asyncio.run(indexer.attach_vectors(
         kb_id=9, document_id=5, chunk_ids=[100, 101], vectors=[[0.1, 0.2], [0.3, 0.4]],
+        contents=["甲正文", "乙正文"],
     ))
     assert calls == ["ensure:9:2", "upsert:9"]
     assert upserted == [[
-        {"chunk_id": 100, "doc_id": 5, "vector": [0.1, 0.2]},
-        {"chunk_id": 101, "doc_id": 5, "vector": [0.3, 0.4]},
+        {"chunk_id": 100, "doc_id": 5, "vector": [0.1, 0.2], "content": "甲正文"},
+        {"chunk_id": 101, "doc_id": 5, "vector": [0.3, 0.4], "content": "乙正文"},
     ]]
     # 主键复用契约（vector_id == chunk_id）：回填退化成一条 SET，不必逐行 CASE
     assert "UPDATE kb_chunks SET vector_id=kb_chunks.id" in str(executed[-1])
@@ -1507,8 +1738,10 @@ def test_attach_vectors_upserts_and_backfills(monkeypatch):
 def test_attach_vectors_ensures_collection_once(monkeypatch):
     """逐批写向量不该每批多一次 has_collection 往返。"""
     indexer, calls, _, _ = _indexer_env(monkeypatch)
-    for chunk_ids, vecs in (([100], [[0.1, 0.2]]), ([101], [[0.3, 0.4]])):
-        asyncio.run(indexer.attach_vectors(kb_id=9, document_id=5, chunk_ids=chunk_ids, vectors=vecs))
+    for chunk_ids, vecs, bodies in (([100], [[0.1, 0.2]], ["甲"]), ([101], [[0.3, 0.4]], ["乙"])):
+        asyncio.run(indexer.attach_vectors(
+            kb_id=9, document_id=5, chunk_ids=chunk_ids, vectors=vecs, contents=bodies,
+        ))
     assert calls.count("ensure:9:2") == 1 and calls.count("upsert:9") == 2
 
 
@@ -1518,7 +1751,9 @@ def test_attach_vectors_failure_does_not_wipe_document(monkeypatch):
         monkeypatch, upsert_exc=vector_store.VectorStoreError("boom")
     )
     with pytest.raises(vector_store.VectorStoreError):
-        asyncio.run(indexer.attach_vectors(kb_id=9, document_id=5, chunk_ids=[100], vectors=[[0.1, 0.2]]))
+        asyncio.run(indexer.attach_vectors(
+            kb_id=9, document_id=5, chunk_ids=[100], vectors=[[0.1, 0.2]], contents=["甲"],
+        ))
     assert calls == ["ensure:9:2", "upsert:9"]  # 没有 delvec：不反向清整篇
 
 
@@ -1527,13 +1762,27 @@ def test_attach_vectors_length_mismatch_raises(monkeypatch):
     with pytest.raises(ValueError, match="不符"):
         asyncio.run(indexer.attach_vectors(
             kb_id=9, document_id=5, chunk_ids=[100], vectors=[[0.1, 0.2], [0.3, 0.4]],
+            contents=["甲"],
         ))
     assert calls == []
 
 
+def test_attach_vectors_content_count_mismatch_raises(monkeypatch):
+    """正文条数也得卡在同一道门上：错位不报错、只静默脏掉 BM25 召回，必须停在碰向量层之前。"""
+    indexer, calls, executed, upserted = _indexer_env(monkeypatch)
+    with pytest.raises(ValueError, match="正文条数"):
+        asyncio.run(indexer.attach_vectors(
+            kb_id=9, document_id=5, chunk_ids=[100, 101], vectors=[[0.1, 0.2], [0.3, 0.4]],
+            contents=["只有一片"],
+        ))
+    assert calls == [] and upserted == [] and executed == []
+
+
 def test_attach_vectors_empty_batch_is_noop(monkeypatch):
     indexer, calls, executed, _ = _indexer_env(monkeypatch)
-    asyncio.run(indexer.attach_vectors(kb_id=9, document_id=5, chunk_ids=[], vectors=[]))
+    asyncio.run(indexer.attach_vectors(
+        kb_id=9, document_id=5, chunk_ids=[], vectors=[], contents=[],
+    ))
     assert calls == [] and executed == []
 
 

@@ -85,6 +85,12 @@ class Settings(BaseSettings):
     # 默认值是“别把限流窗口打穿”的保守量，不是按某家实测配额推的，按自己端点档位调。
     embedding_max_inflight: int = 10
 
+    # --- 混合召回（dense + BM25，原语与端点都在 vector 服务）---
+    # 只作用于 POST /vector/v1/bases/{kb_id}/search：两路各取 candidate 条，RRF 融合后留 top_k。
+    retrieval_top_k: int = 5           # 送给下游（问答轮）的默认召回数；请求可逐次覆盖
+    retrieval_candidate_k: int = 30    # 单路候选集；太小会让 RRF 只看到各自的头部、融合不出信息
+    retrieval_rrf_k: int = 60          # RRF 平滑常数（业界默认 60）：越大越不看头部名次的差距
+
     # --- 本地 OCR（PDF 混合页内容图分级漏斗的第一级：全量提取文字 + 为 VLM 计数门控）---
     # rapidocr 未安装时自动降级为无 OCR（内容图退回占位块），见 chunk_service/ocr.get_ocr；
     # 2C4G 预算提醒：模型运行时常驻 ~300MB、单核 0.5~2s/图，内存吃紧时置 false 关闭

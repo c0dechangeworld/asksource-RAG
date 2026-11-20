@@ -4,6 +4,7 @@
 - 只负责“向量”这一半：写一批向量（upsert）并回填对应行的 vector_id；MySQL 切片行的
   写入/清理由 chunk 服务的 KbChunkRepository.replace_from_drafts 负责——两半分属两个服务，
   本模块因此**只被 vector 服务装配**，chunk 服务与 api 服务都不该 import 它（省下 pymilvus）；
+  写向量时顺带递上切片正文：那是 Milvus 原生 BM25 的输入列，不是多余副本（见 vector_store）；
 - 重放幂等靠 upsert：续跑的定义就是“同一批重做”，chunk_id 复用 kb_chunks.id 作 Milvus 主键，
   故不需要每批预删，单批失败也不反向清整篇（那会销毁已付过账的批次）；
 - vector_id 回填退化成一条 SET vector_id = id（主键复用契约的直接红利）；
@@ -39,16 +40,20 @@ class MilvusVectorIndexer(VectorIndexer):
         document_id: int,
         chunk_ids: list[int],
         vectors: list[list[float]],
+        contents: list[str],
     ) -> None:
         if len(chunk_ids) != len(vectors):
             raise ValueError(f"向量条数({len(vectors)})与切片条数({len(chunk_ids)})不符")
+        if len(chunk_ids) != len(contents):
+            # 正文错位不报错、只静默污染 BM25 召回，所以条数必须在这一层就卡住
+            raise ValueError(f"正文条数({len(contents)})与切片条数({len(chunk_ids)})不符")
         if not chunk_ids:
             return
 
         await self.ensure_ready(kb_id=kb_id)
         data = [
-            {"chunk_id": cid, "doc_id": document_id, "vector": vec}
-            for cid, vec in zip(chunk_ids, vectors, strict=True)
+            {"chunk_id": cid, "doc_id": document_id, "vector": vec, "content": body}
+            for cid, vec, body in zip(chunk_ids, vectors, contents, strict=True)
         ]
         # 失败直接向上抛：不整篇清旧，因为这一批之外的向量是已经付过账的检查点
         await run_in_threadpool(vector_store.upsert_vectors, kb_id, data)

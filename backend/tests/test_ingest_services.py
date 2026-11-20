@@ -7,6 +7,7 @@
 3. 复位只扫自己那段：拿全集去复位就是把对端正在跑的作业打成 failed。
 
 约定同既有测试：不用 pytest-asyncio，asyncio.run 驱动。
+接收侧另外涵盖了 vector 的混合召回端点（本服务唯一的读路径）：它的降级、鉴权与错误码归类。
 运行（在 backend 目录）：
     python -m pytest tests/test_ingest_services.py -v
 """
@@ -15,7 +16,7 @@ from __future__ import annotations
 import asyncio
 import json
 from contextlib import asynccontextmanager
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
@@ -286,6 +287,171 @@ def test_business_routes_require_token_on_both_services(monkeypatch):
     client = TestClient(vector_app)
     assert client.post("/vector/v1/documents/1/embed", json={}).status_code == 401
     assert client.delete("/vector/v1/bases/9/collection").status_code == 401
+    # 新增的读路径也一样：它经 include_router 统一挂鉴权，不因为“只是查”而豁免
+    assert client.post("/vector/v1/bases/9/search", json={"query": "x"}).status_code == 401
+
+
+# ==================== 接收侧：混合召回端点 ====================
+_UNSET = object()  # 哨兵：默认值不能用 None——本组里 None 另有语义（库不存在 / 装配拦截）
+
+
+def _search_client(monkeypatch, *, enabled=True, kb=_UNSET, hybrid=None, embedder=_UNSET):
+    """把检索端点的四个外部依赖都换成替身，返回 (client, 递经 hybrid_search 的参数列表)。
+
+    kb 传 None 表示“库不存在”；embedder 传 None 表示“装配拦截”（build_embedder_for_kb 抛错）。
+    """
+    from types import SimpleNamespace
+
+    from vector_service import vector_store
+    from vector_service import processor as vector_pipeline
+
+    calls: list[dict] = []
+    monkeypatch.setattr(vector_store, "is_enabled", lambda: enabled)
+    monkeypatch.setattr("common.core.database.AsyncSessionLocal", _session_scope)
+    kb_obj = SimpleNamespace(embedding_dim=4) if kb is _UNSET else kb
+    monkeypatch.setattr(
+        "common.repositories.kb_repo.KnowledgeBaseRepository",
+        Mock(return_value=SimpleNamespace(get_by_id=AsyncMock(return_value=kb_obj))),
+    )
+    if embedder is None:
+        async def _blocked(session, *, dim):
+            raise RuntimeError(f"维度不符：端点不是 {dim}")
+        monkeypatch.setattr(vector_pipeline, "build_embedder_for_kb", _blocked)
+    else:
+        if embedder is _UNSET:  # 默认给一个“能嵌出定长向量”的替身
+            embedder = SimpleNamespace(embed=AsyncMock(return_value=[[0.5, 0.5]]))
+        monkeypatch.setattr(
+            vector_pipeline, "build_embedder_for_kb", AsyncMock(return_value=embedder)
+        )
+
+    def _hybrid(kb_id, **kwargs):
+        calls.append(kwargs | {"kb_id": kb_id})
+        if callable(hybrid):
+            return hybrid(kb_id, **kwargs)  # 给可调用体同样的入参，方便它抛错
+        return hybrid or []
+
+    monkeypatch.setattr(vector_store, "hybrid_search", _hybrid)
+    # 本组用例不验鉴权，把本地开发的“空 token 即放行”钉住免受宿主 .env 影响
+    monkeypatch.setattr(settings, "internal_api_token", "")
+    from vector_service.main import app as vector_app
+
+    return TestClient(vector_app), calls
+
+
+def test_search_endpoint_reports_empty_when_vector_layer_off(monkeypatch):
+    """没配向量层时检索回空结果：语义上“没得查”确实就是空，不该把降级变成用户看得见的报错。"""
+    client, calls = _search_client(monkeypatch, enabled=False)
+
+    resp = client.post("/vector/v1/bases/9/search", json={"query": "备份策略"})
+
+    assert resp.status_code == 200
+    assert resp.json() == {"enabled": False, "results": []}
+    assert calls == []
+
+
+def test_search_endpoint_ships_query_to_both_routes_and_hides_content(monkeypatch):
+    """递经向量层的必须是一句原文 + 一个 dense 向量；回给调用方的只有 id 与分数。"""
+    monkeypatch.setattr(settings, "retrieval_candidate_k", 30)
+    monkeypatch.setattr(settings, "retrieval_rrf_k", 60)
+    client, calls = _search_client(
+        monkeypatch, hybrid=[(7, 3, 0.032), (9, 3, 0.016)]
+    )
+
+    resp = client.post("/vector/v1/bases/9/search", json={"query": "备份策略", "top_k": 2})
+
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["enabled"] is True
+    assert body["results"] == [
+        {"chunk_id": 7, "document_id": 3, "score": 0.032},
+        {"chunk_id": 9, "document_id": 3, "score": 0.016},
+    ]
+    # 正文不返：那份只是索引副本，调用方回 MySQL 取才能拿到真相（也省一回带宽）
+    assert all("content" not in r for r in body["results"])
+    (call,) = calls
+    assert call["dense"] == [0.5, 0.5] and call["query_text"] == "备份策略"
+    assert call["k"] == 2 and call["candidate"] == 30 and call["rrf_k"] == 60
+
+
+def test_search_endpoint_falls_back_to_settings_top_k(monkeypatch):
+    """不传 top_k 就用服务端的 retrieval_top_k：调用方不必每个请求重复表态同一个数。"""
+    monkeypatch.setattr(settings, "retrieval_top_k", 4)
+    client, calls = _search_client(monkeypatch)
+
+    assert client.post("/vector/v1/bases/9/search", json={"query": "q"}).status_code == 200
+    assert calls[0]["k"] == 4
+
+
+def test_search_endpoint_clamps_top_k_to_candidate(monkeypatch):
+    """top_k 超过单路候选集就没意义（两路各只取 candidate 条）：夹住而不是多回几条。"""
+    monkeypatch.setattr(settings, "retrieval_candidate_k", 30)
+    client, calls = _search_client(monkeypatch)
+
+    client.post("/vector/v1/bases/9/search", json={"query": "q", "top_k": 999})
+
+    assert calls[0]["k"] == 30
+
+
+@pytest.mark.parametrize("query", ["", "   ", "x" * 2001])
+def test_search_endpoint_rejects_unusable_query(monkeypatch, query):
+    """空串、纯空白、超长都直接 422：它们进了分词器什么也匹配不上，还要白付一次嵌入调用。"""
+    client, calls = _search_client(monkeypatch)
+
+    assert client.post("/vector/v1/bases/9/search", json={"query": query}).status_code == 422
+    assert calls == []
+
+
+def test_search_endpoint_missing_kb_is_404(monkeypatch):
+    client, calls = _search_client(monkeypatch, kb=None)
+
+    assert client.post("/vector/v1/bases/9/search", json={"query": "q"}).status_code == 404
+    assert calls == []
+
+
+def test_search_endpoint_blocks_dim_mismatch_with_readable_error(monkeypatch):
+    """端点维度与本库不符：409 + 人话，而不是 500 或者一堆无意义的 dense 分数。"""
+    client, calls = _search_client(monkeypatch, embedder=None)
+
+    resp = client.post("/vector/v1/bases/9/search", json={"query": "q"})
+
+    assert resp.status_code == 409
+    assert "维度不符" in resp.json()["detail"]
+    assert calls == []
+
+
+def test_search_endpoint_reports_embedding_failure_as_503(monkeypatch):
+    """查询侧嵌入失败（上游拖死/配额打光）也是依赖问题：503，不是 500 traceback。"""
+    from types import SimpleNamespace
+
+    from vector_service.embedding import EmbeddingError
+
+    async def _dead(texts):
+        raise EmbeddingError("嵌入调用失败: HTTP 503")
+
+    client, calls = _search_client(
+        monkeypatch, embedder=SimpleNamespace(embed=_dead)
+    )
+
+    resp = client.post("/vector/v1/bases/9/search", json={"query": "q"})
+
+    assert resp.status_code == 503
+    assert "查询向量化失败" in resp.json()["detail"]
+    assert calls == []  # 没拿到 dense 就不该去碰向量层
+
+
+def test_search_endpoint_reports_vector_layer_failure_as_503(monkeypatch):
+    """向量层查不到是依赖不可用，不是调用方请求写错：503 与 4xx 分开才不会让人去改查询。"""
+    from vector_service import vector_store
+
+    def _boom(kb_id, **_kwargs):
+        raise vector_store.VectorStoreError("collection kb_9 查不了")
+
+    client, _ = _search_client(monkeypatch, hybrid=_boom)
+
+    resp = client.post("/vector/v1/bases/9/search", json={"query": "q"})
+
+    assert resp.status_code == 503
+    assert "collection kb_9 查不了" in resp.json()["detail"]
 
 
 # ==================== 启动期复位：签名逼调用方表态 ====================

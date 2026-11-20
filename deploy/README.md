@@ -318,6 +318,28 @@ sudo ufw enable
 - **判据**：修好后 `asr_milvus` 稳定 `Up`、`RestartCount=0`、日志出现 `Milvus Proxy ... successfully started`。
 - 注意：该凭据坑与版本无关，2.5.x / 2.6.x 同样中招，别误判成版本问题去升降级。
 
+### 11.7 混合检索（dense + BM25）
+
+写向量时同一批行会带上一份正文副本，Milvus 服务端据此建 BM25 稀疏索引；查询两路并行、RRF 融合。**只做到召回**：api 侧的对外检索端点与问答接入尚未存在。
+
+- **schema**：一库一 collection、5 字段——`chunk_id`(INT64 PK) / `vector`(FLOAT_VECTOR，FLAT+COSINE) / `doc_id` / `content`(VARCHAR，开分词) / `sparse_vector`(SPARSE_FLOAT_VECTOR，SPARSE_INVERTED_INDEX+BM25)。后两列由 `Function(content_bm25)` 绑定，写入方**不能自填** `sparse_vector`。
+- **为什么正文必须存进 Milvus**：原生 BM25 只有 Function 一条路，而 Function 的输入必须是一张已存在、开了分析器的 VARCHAR 列。实测三条绕法全被拒：insert 省略 `content` → `Insert missed an field 'content'`；手动塞 `sparse_vector` → `unexpected function output field`；不挂 Function 的裸稀疏列不许用 BM25 度量（只能 IP）。零冗余只剩「自己算词权重塞裸稀疏向量」（IDF 与长度归一得在写入时预烘进每一行，等于把语料快照烤死，语料一变全过期）或「全文检索搬出 Milvus」（MySQL FULLTEXT+ngram / PG / ES——冗余只是换地方，且一次查询跨两个系统、排序还得自己融合）。存正文的代价约 +60%/行，读路径不翻倍。
+- **分词器 `chinese`（内建 jieba）**：默认的 `standard` 按 unicode 切，对中文等于不切，BM25 退化到近乎无效；`ik` 更细但要在 Milvus 侧装插件，当前没有。该属性只能建表时定，日后要改同样走下面的三步。
+- **融合用 RRF 而非加权和**：BM25 分数无上界、COSINE 在 0~1，量纲不可比，只有名次可比；`RETRIEVAL_RRF_K` 是 RRF 的平滑常数，越大越不分高下。
+- **检索端点只返 id、不返正文**：`POST /vector/v1/bases/{kb_id}/search`，body `{"query": "...", "top_k": 5}`（经 `X-Internal-Token` 保护，本地未配密钥时自动放行），返回 `[{chunk_id, document_id, score}]`。Milvus 那份 `content` 只是索引副本，展示与喂 LLM 一律回 MySQL 取，且**必须带 `vector_id IS NOT NULL` 过滤**——否则会把没向量的行当检索结果。
+- **三个 knob 的作用域只在 vector-svc**：`RETRIEVAL_TOP_K`(5，返回条数)、`RETRIEVAL_CANDIDATE_K`(30，两路各取多少候选，同时是 `top_k` 的上限)、`RETRIEVAL_RRF_K`(60)。真值只在 `common/core/config.py` 一处，`.env.example` 里是注释态，compose 已对 vector-svc 显式透传（compose 不转发未声明变量）。backend / chunk-svc 读不到也不必读。
+- **`content` 按字节截断**：Milvus `VARCHAR` 的 `max_length` 算的是**字节**（上限 65535），而 `kb_chunks.content` 是 MEDIUMTEXT，故 `upsert_vectors` 先按 UTF-8 字节切（取 60000 留余量）再 `decode(errors="ignore")`，不留半个汉字。超长切片上的 BM25 是近似匹配——命中不到先查这里，不是分词器。
+
+**schema 迁移必须三步齐全**（本次变更前项目从未建过 collection，所以现在建出来就是新 schema；将来再演进 schema 才走这三步）：
+
+1. drop 目标库 collection：`DELETE /vector/v1/bases/{kb_id}/collection`（或按 `knowledge_bases` 逐库来）。
+2. ⚠ `UPDATE kb_chunks SET vector_id = NULL WHERE kb_id = ?`。
+3. 重新摄取：指纹一致 → 跳过解析与切分只补向量，但 embedding 是全量重付。
+
+第 2 步是陷阱所在：续跑判据是 `vector_id IS NULL`，只 drop 而不清 MySQL 的记账，重摄会命中「无欠账」直接置 ready，Milvus 从此空着、且任何日志都照不出来。`ensure_collection` 对已存在的 collection 现在会 `describe_collection` 校验（缺稀疏列 / 缺正文列 / 维度不符即报错），并把这三步原文写进报错文案。
+
+> 运维提醒：嵌入源不可用会让整个检索端点 503——BM25 那一路本身不吃 embedding（倒排索引在 Milvus 里），但编排上没留“只走单路”的兜底（那等于静默换召回策略）。反之换嵌入端点后，老库的 dense 分数已无意义：现有拦截只比 dim 不比 model，新向量与老向量不在同一空间却照样能查，务必按既有流程全量重嵌。
+
 ---
 
 ## 附：开发 vs 生产启动的区别（为什么不能直接用 run.sh 上线）

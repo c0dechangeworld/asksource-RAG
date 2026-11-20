@@ -331,12 +331,17 @@ class VectorIndexer(ABC):
         document_id: int,
         chunk_ids: list[int],
         vectors: list[list[float]],
+        contents: list[str],
     ) -> None:
-        """写一批向量并回填这批行的 vector_id（批 = 编排层的检查点单位）。
+        """写一批向量（连带正文）并回填这批行的 vector_id（批 = 编排层的检查点单位）。
 
-        约定：chunk_ids 与 vectors 等长同序；写向量用 upsert，重放同一批不会留重复实体，
-        因此失败时不必也不应反向清整篇（那一批之外的向量是已经付过账的成果）。
+        约定：chunk_ids / vectors / contents 三者等长同序；写向量用 upsert，重放同一批不会留
+        重复实体，因此失败时不必也不应反向清整篇（那一批之外的向量是已经付过账的成果）。
         前置：本实现自行 ensure_collection（首次用到该库时问一次 server，不是每批一次）。
+
+        contents 为什么得跟着走：混合检索的 BM25 那一路就地分词，而分词器的输入列存在
+        向量库里（Milvus 原生 BM25 靠 Function 绑定正文列，实测不递 content 直接拒写）。
+        它与向量同源同序是硬要求：正文错位不会报错，只会让 BM25 召回与向量召回答非所问。
         """
         raise NotImplementedError
 
