@@ -16,6 +16,7 @@ import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, Mock
 
+import httpx
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -25,6 +26,7 @@ from conftest import make_db_session
 from api_service.routes import chat as chat_routes
 from api_service.services import chat_service as cs
 from api_service.services.chat_service import ChatError, ChatService, Turn
+from api_service.services.rerank_config_service import RerankConfigService
 from common.core.config import settings
 from common.core.database import get_db
 from common.repositories.chat_repo import ConversationRepository, MessageRepository
@@ -73,6 +75,8 @@ def guest_env(monkeypatch):
         AsyncMock(return_value={"id": 1, "label": "主用", "base_url": "https://x/v1",
                                 "model": "m1", "api_key": "sk-1"}),
     )
+    # 重排默认关掉：_build_context 进召回前就会读选用端点，不桩会在替身 session 上碰壁
+    monkeypatch.setattr(RerankConfigService, "get_active_endpoint", AsyncMock(return_value=None))
     # 配了向量地址才算真走检索：没配时服务层在第一跳就短路，下面那个替身一次也不会被叫到
     monkeypatch.setattr(settings, "vector_service_url", "http://vector-svc:8002")
 
@@ -310,6 +314,32 @@ def test_generation_failure_emits_error_event(guest_env, monkeypatch):
     # 失败帧也带耗时："等了很久才失败"本身就是需要知道的信息
     assert isinstance(events[-1][1]["elapsed_ms"], int)
     assert guest_env.finalize.await_args.args[1] == "failed"
+
+
+def test_rerank_degrade_notice_reaches_meta_frame(guest_env, monkeypatch):
+    """重排降级的说明要能跟着 meta 帧出去：服务层 append 了不等于用户看得见。"""
+    monkeypatch.setattr(
+        RerankConfigService, "get_active_endpoint",
+        AsyncMock(return_value={"id": "r1", "label": "重排", "base_url": "https://r/v1",
+                                "model": "", "api_key": "sk-r"}),
+    )
+
+    async def _two_hits(kb_id, query, top_k=None):
+        return [
+            {"chunk_id": 11, "document_id": 100, "score": 0.9},
+            {"chunk_id": 12, "document_id": 100, "score": 0.8},
+        ]
+
+    monkeypatch.setattr(cs.ingest_client, "search_kb", _two_hits)
+    monkeypatch.setattr(KbChunkRepository, "list_searchable_by_ids", AsyncMock(return_value=[
+        SimpleNamespace(id=11, content="甲", section_path=None, page_start=None, page_end=None),
+        SimpleNamespace(id=12, content="乙", section_path=None, page_start=None, page_end=None),
+    ]))
+    monkeypatch.setattr(httpx.AsyncClient, "post", AsyncMock(return_value=httpx.Response(500, text="busy")))
+
+    meta = _events(_app(user=None), {"content": "问"})[0][1]
+
+    assert any("重排序" in n for n in meta["notices"])
 
 
 def test_keepalive_ping_does_not_break_stream(monkeypatch):

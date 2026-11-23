@@ -26,6 +26,7 @@ from api_service.services.chat_service import (
     fuse_candidates,
 )
 from api_service.services.llm_config_service import LlmConfigService
+from api_service.services.rerank_config_service import RerankConfigService
 from conftest import make_db_session
 from common.core import ingest_client
 from common.core.config import settings
@@ -89,6 +90,13 @@ def _chunk_row(cid: int, content: str = "正文", **kw) -> SimpleNamespace:
         id=cid, content=content, section_path=kw.get("section_path"),
         page_start=kw.get("page_start"), page_end=kw.get("page_end"),
     )
+
+
+@pytest.fixture(autouse=True)
+def _rerank_off_by_default(monkeypatch):
+    """重排默认关掉：本文件的既有用例全都以"融合序=最终序"为前提写，扩池与重排一跳
+    都会改变它们的可见行为；验重排的用例自己在体内覆盖这个桩（后设者生效）。"""
+    monkeypatch.setattr(RerankConfigService, "get_active_endpoint", AsyncMock(return_value=None))
 
 
 # ==================== 跨库加权融合 ====================
@@ -549,6 +557,165 @@ def test_hits_without_any_usable_row_are_reported(monkeypatch):
 
     assert chunks == []
     assert len(notices) == 1 and "无可用正文" in notices[0]
+
+
+# ==================== 重排序（精排层） ====================
+def _enable_rerank(monkeypatch, **ep_kw) -> None:
+    """覆盖掉文件级的默认关：验重排的用例自己把选用端点桩成有值。"""
+    ep = {"id": "r1", "label": "重排", "base_url": "https://r/v1",
+          "model": "bge-reranker", "api_key": "sk-r"}
+    ep.update(ep_kw)
+    monkeypatch.setattr(RerankConfigService, "get_active_endpoint", AsyncMock(return_value=ep))
+
+
+def _fake_post(monkeypatch, resp: httpx.Response | None = None, exc: Exception | None = None) -> dict:
+    """把重排那一跳的 HTTP 换成替身，记下真正发出的请求体；resp/exc 二选一。"""
+    seen: dict = {}
+
+    async def _post(_self, url, *, json, headers):
+        seen["url"] = url
+        seen["body"] = json
+        seen["headers"] = headers
+        if exc is not None:
+            raise exc
+        assert resp is not None, "用例没给响应也没给异常，不该真发请求"
+        return resp
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", _post)
+    return seen
+
+
+def _two_hit_env(monkeypatch) -> None:
+    """两路命中 + 正文齐全：重排用例的公共底座（len>1 才会真发那一跳）。"""
+    _search(monkeypatch, {1: _hits((11, 100, 0.9), (12, 100, 0.8))})
+    monkeypatch.setattr(
+        KbChunkRepository, "list_searchable_by_ids",
+        AsyncMock(return_value=[_chunk_row(11, "甲"), _chunk_row(12, "乙")]),
+    )
+    monkeypatch.setattr(KbDocumentRepository, "list", AsyncMock(return_value=[]))
+
+
+def test_rerank_skipped_when_endpoint_absent(monkeypatch):
+    """没配端点 = 这层不存在：不发 HTTP、不扩池、次序与 score 都是融合原样。"""
+    _two_hit_env(monkeypatch)
+    boom = Mock(side_effect=AssertionError("不该发请求"))
+    monkeypatch.setattr(httpx.AsyncClient, "post", boom)
+
+    chunks, notices = asyncio.run(_service()._build_context([1], "问"))
+
+    assert boom.call_count == 0 and notices == []
+    assert [c.chunk_id for c in chunks] == [11, 12]
+
+
+def test_rerank_reorders_and_rewrites_scores(monkeypatch):
+    """成功重排：请求体形状、按 relevance_score 换序、score 改写给 citations。"""
+    _enable_rerank(monkeypatch)
+    _two_hit_env(monkeypatch)
+    seen = _fake_post(monkeypatch, resp=httpx.Response(200, json={"results": [
+        {"index": 1, "relevance_score": 0.95},
+        {"index": 0, "relevance_score": 0.01},
+    ]}))
+
+    chunks, notices = asyncio.run(_service()._build_context([1], "问"))
+
+    assert seen["url"] == "https://r/v1/rerank"
+    assert seen["body"] == {"query": "问", "documents": ["甲", "乙"], "top_n": 2, "model": "bge-reranker"}
+    assert seen["headers"]["Authorization"] == "Bearer sk-r"
+    assert [c.chunk_id for c in chunks] == [12, 11]  # 上游说 12 更相关，融合序让位
+    assert chunks[0].score == pytest.approx(0.95)  # score 换轨到重排分
+    assert notices == []
+
+
+def test_rerank_omits_model_key_when_not_configured(monkeypatch):
+    """端点没填 model 就不带这个键：与配置域其余请求同规（自建服务常不收）。"""
+    _enable_rerank(monkeypatch, model="")
+    _two_hit_env(monkeypatch)
+    seen = _fake_post(monkeypatch, resp=httpx.Response(200, json={"results": [
+        {"index": 0, "relevance_score": 0.9},
+        {"index": 1, "relevance_score": 0.1},
+    ]}))
+
+    asyncio.run(_service()._build_context([1], "问"))
+
+    assert "model" not in seen["body"]
+
+
+def test_rerank_pool_expands_then_final_truncation(monkeypatch):
+    """扩池在融合截取（给重排留可挑的余地），收口在重排之后（进 prompt 仍是 top_k 条）。"""
+    monkeypatch.setattr(settings, "retrieval_top_k", 1)
+    monkeypatch.setattr(settings, "rerank_candidate_n", 3)
+    _enable_rerank(monkeypatch)
+    _search(monkeypatch, {1: _hits(
+        (11, 100, 0.9), (12, 100, 0.8), (13, 101, 0.7), (14, 101, 0.6), (15, 102, 0.5))})
+    monkeypatch.setattr(
+        KbChunkRepository, "list_searchable_by_ids",
+        AsyncMock(return_value=[_chunk_row(11, "甲"), _chunk_row(12, "乙"), _chunk_row(13, "丙")]),
+    )
+    monkeypatch.setattr(KbDocumentRepository, "list", AsyncMock(return_value=[]))
+    seen = _fake_post(monkeypatch, resp=httpx.Response(200, json={"results": [
+        {"index": 2, "relevance_score": 0.9},
+        {"index": 1, "relevance_score": 0.5},
+        {"index": 0, "relevance_score": 0.1},
+    ]}))
+
+    chunks, _ = asyncio.run(_service()._build_context([1], "问"))
+
+    assert seen["body"]["documents"] == ["甲", "乙", "丙"]  # 池=3：5 路命中只带了融合头三名
+    assert [c.chunk_id for c in chunks] == [13]  # 倒序重排后再截回 top_k=1
+
+
+@pytest.mark.parametrize("failure", [
+    httpx.ConnectError("连接重置"),
+    httpx.Response(500, text="busy"),
+])
+def test_rerank_failure_falls_back_to_fusion_order(monkeypatch, failure):
+    """网络错与 5xx 同路：回退融合序 + 一句降级说明，而不是把整轮问答拦下来。"""
+    _enable_rerank(monkeypatch)
+    _two_hit_env(monkeypatch)
+    _fake_post(
+        monkeypatch,
+        exc=failure if isinstance(failure, Exception) else None,
+        resp=None if isinstance(failure, Exception) else failure,
+    )
+
+    chunks, notices = asyncio.run(_service()._build_context([1], "问"))
+
+    assert [c.chunk_id for c in chunks] == [11, 12]  # 融合序原样，回退不是乱序
+    assert chunks[0].score == pytest.approx(0.7 + 0.3 / 61)  # 降级时 score 仍是融合分
+    assert len(notices) == 1 and "重排序" in notices[0] and "融合排序" in notices[0]
+
+
+@pytest.mark.parametrize("body", [
+    {},  # 没有 results
+    {"results": [{"index": 0, "relevance_score": 0.9}]},  # 少给一条：有位次没被说过
+    {"results": [{"index": 5, "relevance_score": 0.9}, {"index": 0, "relevance_score": 0.1}]},  # 越界
+    {"results": [{"index": 0, "relevance_score": "很高"}, {"index": 1, "relevance_score": 0.1}]},  # 非数值
+])
+def test_rerank_bad_shape_falls_back(monkeypatch, body):
+    """形状不对与服务挂了同罪：拿残缺/越界的次序当最终次序比回退更糟。"""
+    _enable_rerank(monkeypatch)
+    _two_hit_env(monkeypatch)
+    _fake_post(monkeypatch, resp=httpx.Response(200, json=body))
+
+    chunks, notices = asyncio.run(_service()._build_context([1], "问"))
+
+    assert [c.chunk_id for c in chunks] == [11, 12]
+    assert len(notices) == 1 and "重排序" in notices[0]
+
+
+def test_single_chunk_skips_the_rerank_hop(monkeypatch):
+    """只有一条候选时省那一跳：无可重排，也免得上游对单文档请求的行为抖动次序。"""
+    _enable_rerank(monkeypatch)
+    _search(monkeypatch, {1: _hits((11, 100, 0.9))})
+    monkeypatch.setattr(KbChunkRepository, "list_searchable_by_ids", AsyncMock(return_value=[_chunk_row(11, "甲")]))
+    monkeypatch.setattr(KbDocumentRepository, "list", AsyncMock(return_value=[]))
+    boom = Mock(side_effect=AssertionError("不该发请求"))
+    monkeypatch.setattr(httpx.AsyncClient, "post", boom)
+
+    chunks, notices = asyncio.run(_service()._build_context([1], "问"))
+
+    assert boom.call_count == 0 and notices == []
+    assert [c.chunk_id for c in chunks] == [11]
 
 
 # ==================== 生成：退避判据、瞬时故障重试与白卷诊断 ====================

@@ -10,6 +10,9 @@
    （vector 服务负责，见 vector_service/vector_store.hybrid_search）；这里做的是
    **跨库**合并——不同 collection 的 score 量级不可比（同一句 query 在 A 库拿 0.03、
    在 B 库拿 0.017 完全可能），所以先在库内 min-max 归一再按权重合成。
+   其上还有一层可选的 rerank 精排（配置了 rerank 端点才生效）：前两次排序解决"谁进候选"，
+   精排解决"候选里谁真正回答问题"——它要正文，所以只能站在取完正文之后；
+   任何失败回退融合序并随 notices 说明，未配置则整层跳过（行为与历史逐字一致）。
 3. **生成中途不丢账**：用户消息在流式开始前就提交；助手消息由 finalize 落在**独立会话**
    里，正常/失败/断开三条路都各落一行（status=ok/failed/interrupted）——已经付过钱的
    token 不该因为一次断连凭空消失，与摄取侧"消费即落"同源。
@@ -30,7 +33,7 @@ import asyncio
 import json
 import logging
 from collections.abc import AsyncIterator, Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 import httpx
@@ -38,6 +41,7 @@ from sqlalchemy import func
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api_service.services.llm_config_service import LlmConfigService
+from api_service.services.rerank_config_service import RerankConfigService, _rerank_url
 from common.core import ingest_client
 from common.core.config import settings
 from common.core.database import AsyncSessionLocal
@@ -234,6 +238,33 @@ def fuse_candidates(
     # 次级键固定为 chunk_id：同分时排序结果不随 dict 迭代顺序飘，测试与分页都才有确定答案
     merged.sort(key=lambda c: (-c.score, c.chunk_id))
     return merged[:limit]
+
+
+def _rerank_order(body: Mapping[str, Any], n: int) -> list[tuple[int, float]]:
+    """校验 rerank 响应形状并摊成 (原下标, 相关度分)；任何不对都抛 ValueError 给回退。
+
+    条数与 index 范围都要钉：上游少给一条就意味着有一个候选的位次没被说过，
+    拿残缺的次序当最终次序是比回退更糟的错。越界/缺失/非数值都由这里的显式
+    转换报出来，而不是在装配处拿 KeyError/TypeError 碰运气。
+    """
+    results = body.get("results")
+    if not isinstance(results, list):
+        raise ValueError("响应缺少 results 数组")
+    out: list[tuple[int, float]] = []
+    for item in results:
+        if not isinstance(item, Mapping):
+            raise ValueError(f"results 元素不是对象：{item!r:.120}")
+        try:
+            idx = int(item["index"])
+            score = float(item["relevance_score"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError(f"results 元素缺 index/relevance_score：{exc}") from exc
+        if not 0 <= idx < n:
+            raise ValueError(f"index 越界：{idx}（候选 {n} 条）")
+        out.append((idx, score))
+    if len(out) != n:
+        raise ValueError(f"返回 {len(out)} 条，期望 {n} 条")
+    return out
 
 
 def _page_label(start: int | None, end: int | None) -> str:
@@ -542,7 +573,7 @@ class ChatService:
     async def _build_context(
         self, kb_ids: Sequence[int], question: str
     ) -> tuple[list[ContextChunk], list[str]]:
-        """并行召回 + 融合 + 取正文；任一跳失败只影响它自己那一路。
+        """并行召回 + 跨库融合 + 取正文（+ 可选重排）；任一跳失败只影响它自己那一路。
 
         第二个返回值是**给用户看**的降级说明。为什么不能只写日志：降级后模型照常作答，
         答案看起来与平时一模一样，用户却不知道这一轮根本没有库内依据——日志只有运维会看，
@@ -550,10 +581,20 @@ class ChatService:
         """
         if not kb_ids:
             return [], ["本轮未选择知识库，回答不依据库内资料。"]
-        candidates, notices = await self._retrieve(list(kb_ids), question)
+        # 启用与否在召回**之前**判：扩池这件事发生在融合层的截取上，到取完正文再问就来不及了
+        rerank_ep = await RerankConfigService(self._session).get_active_endpoint()
+        pool_k = settings.rerank_candidate_n if rerank_ep else None
+        candidates, notices = await self._retrieve(list(kb_ids), question, top_k=pool_k)
         chunks = await self._load_context(candidates)
         if candidates and not chunks:
             notices.append("召回到的资料均无可用正文（向量未落成或文档已删），本轮未引用库内内容。")
+            return chunks, notices
+        if rerank_ep and len(chunks) > 1:
+            # 单条没什么可重排的：省一跳，也免得上游对单文档请求行为不一致时抖动次序
+            chunks, degrade = await self._rerank(question, chunks, rerank_ep)
+            if degrade:
+                notices.append(degrade)
+            chunks = chunks[: settings.retrieval_top_k]
         return chunks, notices
 
     async def _search_one(self, kb_id: int, query: str) -> list[Mapping[str, Any]]:
@@ -562,7 +603,7 @@ class ChatService:
         return await ingest_client.search_kb(kb_id, query, top_k=settings.retrieval_candidate_k)
 
     async def _retrieve(
-        self, kb_ids: list[int], query: str
+        self, kb_ids: list[int], query: str, top_k: int | None = None
     ) -> tuple[list[Candidate], list[str]]:
         if not settings.vector_service_url.strip():
             logger.info("向量服务未配置，本轮问答降级为无上下文")
@@ -595,7 +636,7 @@ class ChatService:
                     f"全部 {len(kb_ids)} 个知识库检索失败（{'；'.join(failed)}），"
                     "本轮回答未引用知识库内容。"
                 )
-        candidates = fuse_candidates(per_kb)
+        candidates = fuse_candidates(per_kb, top_k=top_k)
         # 只在一跳都没坏时报"未命中"：全失败上面已经说过了，叠两句是噪声
         if not candidates and per_kb:
             notices.append("知识库中未检索到与问题相关的资料，本轮回答未引用库内内容。")
@@ -629,6 +670,40 @@ class ChatService:
                 )
             )
         return out
+
+    async def _rerank(
+        self, question: str, chunks: list[ContextChunk], ep: dict[str, Any]
+    ) -> tuple[list[ContextChunk], str | None]:
+        """一跳精排：把 (query, 正文) 对发 {base}/rerank，按 relevance_score 重排并改写分。
+
+        返回 (重排后的 chunks, 降级说明或 None)。失败一律不分原因回退融合序并附一句
+        说明：重排是可选的增益层，它不可用不该把这轮问答拦下来；但"没重排"必须让用户
+        看见，与检索降级的 notices 同一约定。不重试：前台同步链路，重试只拉长首 token，
+        而回退后的次序本来就有意义（那是融合序，不是乱序）。
+
+        score 改写为 relevance_score：它是绝对相关度且跨库可比（不像召回分那样受
+        collection 量级影响），与最终次序一致；回退时保持融合分不动。
+        """
+        payload: dict[str, Any] = {
+            "query": question,
+            "documents": [c.content for c in chunks],
+            "top_n": len(chunks),  # 全量回来：截断是编排层的事，上游只管排序
+        }
+        if ep.get("model"):  # model 选填（自建服务常不需），与配置域各请求同规
+            payload["model"] = ep["model"]
+        headers: dict[str, str] = {}
+        if ep.get("api_key"):
+            headers["Authorization"] = f"Bearer {ep['api_key']}"
+        try:
+            async with httpx.AsyncClient(timeout=settings.rerank_timeout_seconds) as client:
+                resp = await client.post(_rerank_url(ep["base_url"]), json=payload, headers=headers)
+            if resp.status_code // 100 != 2:
+                raise ValueError(f"HTTP {resp.status_code}: {resp.text[:200]}")
+            order = _rerank_order(resp.json(), len(chunks))
+        except Exception as exc:  # noqa: BLE001 - 这一层的兜底就是回退，不分原因
+            logger.warning("重排失败，本轮按融合序作答：%s", str(exc)[:200])
+            return chunks, f"重排序服务不可用（{str(exc)[:120]}），本轮按融合排序作答。"
+        return [replace(chunks[idx], score=score) for idx, score in order], None
 
     # ==================== 生成与收尾 ====================
     async def _llm_endpoint(self) -> dict[str, Any]:

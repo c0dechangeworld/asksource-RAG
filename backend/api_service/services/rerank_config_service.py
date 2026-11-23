@@ -7,8 +7,8 @@ CRUD/选一/顺延/回退全部继承，本模块只剩 validate() 钩子差异�
 - 校验方式是实发一条最小 rerank 请求（单条 query + 单篇 documents），
   而非 chat / embeddings；
 - 无附带字段：返回 {}——重排只出相关性分值，没有"维度"这类需要固化的事实；
-- 消费链现状：检索侧重排尚未接线，本域先把端点清单与选用位存好，
-  get_active_endpoint 底座能力现成，问答链落地时直接读。
+- 消费链：chat 召回已接线（chat_service._build_context 读 get_active_endpoint）——
+  配了选用端点才重排，未配置整层跳过（可选增益，不是硬依赖，所以不在花钱前拦门）。
 
 请求/响应按 OpenAI 兼容事实标准（SiliconFlow、Jina、xAI 等同形）：
 POST {base}/rerank，响应 {"results": [{"index", "relevance_score", ...}]}。

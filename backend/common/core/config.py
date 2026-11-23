@@ -106,6 +106,16 @@ class Settings(BaseSettings):
     fusion_score_weight: float = 0.7
     fusion_rrf_weight: float = 0.3
 
+    # --- 重排序（第三次排序：精排，可选层，消费方在 chat_service._rerank）---
+    # 只有配置并选用了 rerank 端点才生效：跨库融合先多留一批候选（重排池），取到正文后
+    # 按 (query, 正文) 对发 {base}/rerank 一跳，按 relevance_score 重排并截回 retrieval_top_k。
+    # 未配置时行为与历史逐字一致（融合序即最终序），失败则回退融合序并随 notices 说明。
+    # 池必须比 top_k 大：重排的价值就是从更大候选里挑，池等于 top_k 时无可挑选。
+    rerank_candidate_n: int = 20
+    # 单跳超时：判别式重排通常亚秒级，10s 已含冷启动余量；不重试（前台同步链路，
+    # 重试只拉长首 token，收益不确定），超时即按失败回退。
+    rerank_timeout_seconds: float = 10.0
+
     # --- 问答（对话接口）---
     # 送给 LLM 的历史消息条数上限（不含本轮输入）：按条不按轮是为了实现简单，
     # 代价是开头可能落在半轮的上一条 assistant 回复上——不影响生成，不特地去对齐。
