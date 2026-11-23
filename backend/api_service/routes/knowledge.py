@@ -1,4 +1,5 @@
-"""知识库与文档的 CRUD 路由。全部端点需登录，且仅库 Owner 可操作。
+"""知识库与文档的 CRUD 路由。除引用来源详情（GET /chunks/{id}，登录/游客都开放，按库可见性
+放行）外，全部端点需登录，且仅库 Owner 可操作。
 
 本服务**不跑摄取流水线**：解析切分在 chunk 服务、向量化入库在 vector 服务（三服务拆分）。
 这里只负责把作业“受理”下来：对端接收也是毫秒级的（只做一次存在性检查就返回 202），
@@ -12,11 +13,12 @@ from typing import Annotated
 
 from fastapi import APIRouter, BackgroundTasks, File, Form, HTTPException, Query, UploadFile, status
 
-from api_service.deps import CurrentUser, DBSession
+from api_service.deps import CurrentUser, DBSession, OptionalUser
 from common.core import ingest_client
 from common.core.config import settings
 from common.core.file_store import DEFAULT_CHUNK_SIZE
 from common.schemas.knowledge import (
+    ChunkOut,
     DocumentOut,
     DocumentUpdate,
     DocumentUpload,
@@ -243,6 +245,22 @@ async def get_document(doc_id: int, session: DBSession, current_user: CurrentUse
     except KbError as exc:
         raise _to_http(exc) from exc
     return DocumentOut.model_validate(doc)
+
+
+@router.get(
+    "/chunks/{chunk_id}",
+    response_model=ChunkOut,
+    summary="引用来源正文详情",
+)
+async def get_chunk_detail(chunk_id: int, session: DBSession, user: OptionalUser):
+    """对话里点开 [n] 取那段被引用的原文：走可选鉴权而不是 CurrentUser，因为游客的引用
+    同样得能点开（只限公开库，判据见服务层 get_chunk）。"""
+    service = get_kb_service(session)
+    try:
+        chunk = await service.get_chunk(user=user, chunk_id=chunk_id)
+    except KbError as exc:
+        raise _to_http(exc) from exc
+    return ChunkOut.model_validate(chunk)
 
 
 @router.patch(

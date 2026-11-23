@@ -95,3 +95,24 @@ class PageDocumentOut(BaseModel):
     total: int
     page: int
     page_size: int
+
+
+class ChunkOut(BaseModel):
+    """一条引用来源的正文详情（对话里点开 [n]）：只给定位与阅读所需的最小集。
+
+    刻意不带 doc_name：KbChunk.document 是懒加载关系，async 下取它会当场 MissingGreenlet；
+    而调用方（对话页的来源抽屉）手里的引用快照已经有文档名、章节路径与页码，
+    这里要补的只有正文本身。
+    """
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    kb_id: int
+    document_id: int
+    chunk_index: int = Field(..., description="文档内切片序号（0 基），可用来判断引用是不是正文开头")
+    content: str
+    char_count: int
+    section_path: str | None
+    page_start: int | None
+    page_end: int | None

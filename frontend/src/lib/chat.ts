@@ -37,6 +37,16 @@ export interface Citation {
   score: number
 }
 
+/**
+ * 一条来源的页码文案：非 PDF 没有页码，缺 page_start 就整段不给（而不是给个 P-）。
+ * 放在 Citation 旁边而不是某个组件里：来源列表与详情抽屉两个消费方必须念出同一个页码，
+ * 各写一份就是一个漂移现场。
+ */
+export function pageLabel(c: Citation): string {
+  if (c.page_start == null) return ''
+  return c.page_end != null && c.page_end !== c.page_start ? `P${c.page_start}-${c.page_end}` : `P${c.page_start}`
+}
+
 /** 上行的历史消息（游客轨道） */
 export interface ChatMessageIn {
   role: 'user' | 'assistant'

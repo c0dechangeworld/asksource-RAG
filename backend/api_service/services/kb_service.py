@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from common.core.config import settings
 from common.core.file_store import get_storage
+from common.models.kb_chunk import KbChunk
 from common.models.kb_document import DocStatus, KbDocument
 from common.models.knowledge_base import KnowledgeBase
 from common.models.user import User
@@ -208,6 +209,25 @@ class KnowledgeService:
             raise KbError("文档不存在", code=404)
         await self._get_owned_kb(user, doc.kb_id)
         return doc
+
+    async def get_chunk(self, *, user: User | None, chunk_id: int) -> KbChunk:
+        """引用来源的正文详情：可见性判据与问答的检索口径对齐，而不是照抄文档详情那套。
+
+        为什么是「public 或 owner」而不是复用 _get_owned_kb：对话链路里游客的检索范围就是
+        list_public()（见 chat_service._guest_scope），公开库的内容本来就已经流给任何提问的
+        人；这里若只认 owner，用户点开自己刚看到的引用反而会 404。反过来把 team 也放开则超出
+        现状——跨用户可见链路未打通，team 对非 owner 既查不到也不该读得到。
+
+        三种落空统一同一句 404：切片不存在（含已随文档删除）、库已删、既不是你的也未公开。
+        不分开写是因为这个端点按 ID 取内容，detail 一区分就成了别人的库号/文档存在性探针。
+        """
+        chunk = await self.chunks.get_by_id(chunk_id)
+        if chunk is None:
+            raise KbError("引用来源不存在或无权访问", code=404)
+        kb = await self.kbs.get_by_id(chunk.kb_id)
+        if kb is None or (kb.visibility != "public" and (user is None or kb.owner_id != user.id)):
+            raise KbError("引用来源不存在或无权访问", code=404)
+        return chunk
 
     async def prepare_ingest(self, *, user: User, doc_id: int) -> KbDocument:
         """摄取端点入口：验归属 → 拒在途 → 复位 pending，返回快照供路由直出。

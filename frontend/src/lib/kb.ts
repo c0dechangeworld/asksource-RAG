@@ -48,6 +48,23 @@ export interface KbDocument {
   update_time: string
 }
 
+/**
+ * 对应后端 ChunkOut：对话里点开引用来源时要读的正文片段。
+ * 刻意不带 doc_name：文档名在引用快照里已经有了，而后端 KbChunk.document 是懒加载关系，
+ * async 下取它会当场炸。chunk_index 是文档内序号（0 基），配合引用里的章节与页码定位。
+ */
+export interface KbChunkDetail {
+  id: number
+  kb_id: number
+  document_id: number
+  chunk_index: number
+  content: string
+  char_count: number
+  section_path: string | null
+  page_start: number | null
+  page_end: number | null
+}
+
 /** 分页信封（对应后端 PageDocumentOut） */
 export interface Page<T> {
   items: T[]
@@ -130,4 +147,13 @@ export function deleteDocument(docId: number): Promise<{ detail: string }> {
  */
 export function ingestDocument(docId: number): Promise<KbDocument> {
   return kbClient.request<KbDocument>(`/documents/${docId}/ingest`, { method: 'POST' })
+}
+
+/**
+ * 读取一条引用来源的正文：GET /chunks/{chunk_id}。
+ * 判据与问答检索口径对齐（公开库连游客都能读，其余只认 owner），所以游客不带令牌也不该 401；
+ * 切片被删、所属库被删、无权访问三种落空后端给同一句 404，detail 由 http 抛成 Error.message。
+ */
+export function getChunkDetail(chunkId: number): Promise<KbChunkDetail> {
+  return kbClient.request<KbChunkDetail>(`/chunks/${chunkId}`)
 }

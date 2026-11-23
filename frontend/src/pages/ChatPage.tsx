@@ -26,14 +26,15 @@
  * 有消息后消息流在上、同款输入卡片提到底部。居中不再按侧栏宽补 padding——双栏骨架下
  * 各列宽度不是常量，把内容放在 main 的 flex 列里由 mx-auto 相对剩余可视区居中即可。
  */
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import type { FormEvent, KeyboardEvent } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
-import { listMessages, sendChat } from '@/lib/chat'
+import { listMessages, pageLabel, sendChat } from '@/lib/chat'
 import type { Citation } from '@/lib/chat'
 import { chatPath, emitChatChanged } from '@/lib/chatHistory'
 import { appendGuestMessages, createGuestConversation, getGuestConversation, pickRecent } from '@/lib/chatLocal'
 import { getToken } from '@/lib/auth'
+import SourceDrawer from '@/components/chat/SourceDrawer'
 import Toast from '@/components/ui/Toast'
 import type { ToastTone } from '@/components/ui/Toast'
 
@@ -77,12 +78,11 @@ function titleFrom(question: string): string {
 }
 
 /**
- * 耗时文案：< 1s 用毫秒，< 60s 用一位小数的秒，再长折成分秒。
- * 三档而不是统一保留两位小数：用户扫一眼要比的是量级（"百毫秒"还是"十几秒"），不是小数点背后有几位。
+ * 耗时文案：统一按秒取整显示（< 60s 直接给整秒，再长折成分秒），不保留小数。
+ * 整秒够了：用户扫一眼比的是量级（几秒还是十几秒），小数那一位没有可比意义。
  */
 function formatElapsed(ms: number): string {
-  if (ms < 1000) return `${Math.round(ms)}ms`
-  if (ms < 60_000) return `${(ms / 1000).toFixed(1)}s`
+  if (ms < 60_000) return `${Math.round(ms / 1000)}s`
   const m = Math.floor(ms / 60_000)
   return `${m}m${Math.round((ms - m * 60_000) / 1000)}s`
 }
@@ -141,26 +141,93 @@ const QUICK_PROMPTS: { label: string; prompt: string; icon: React.ReactNode }[] 
   },
 ]
 
-/** 编号来源条：与正文里的 [n] 一一对应，给的是文档名 + 章节/页码 */
-function CitationBar({ citations }: { citations: Citation[] }) {
+/**
+ * 按文档归并只为了省掉重复的文档名，**不改变计数**：按钮上的数字始终是引用条数（= 正文里 [n] 的个数）。
+ * 同一篇文档供 5 个切片时，用户照样把它们当 5 条来源——它们分属不同章节，依据确实取了 5 处；
+ * 改成按文档去重数出的「1」就会把已经做了的事说成没做。
+ *
+ * 不排序：后端给的 citations 已按融合名次排好（index 就是名次），归并只按首次出现的先后收拢。
+ */
+function groupByDocument(citations: Citation[]) {
+  const groups: { documentId: number; docName: string; entries: Citation[] }[] = []
+  const index = new Map<number, number>()
+  for (const c of citations) {
+    const at = index.get(c.document_id)
+    if (at === undefined) {
+      index.set(c.document_id, groups.length)
+      groups.push({ documentId: c.document_id, docName: c.doc_name, entries: [c] })
+    } else {
+      groups[at].entries.push(c)
+    }
+  }
+  return groups
+}
+
+/**
+ * 引用来源：默认只留一枚「N 条来源」胶囊，点开才是逐条溯源。N = citations.length，
+ * 与正文里的 [n] 逐个对得上——这两个数不一致时用户第一时间就会发现。
+ * 一排 chip 常驻在气泡底部会把正文挤上去，而多数读者只想知道“有没有依据、依据多不多”；
+ * 章节路径与页码属于“真要回原文”那一层，该收在按钮后面。
+ *
+ * 逐条那一层里每一行都是按钮：点下去交给 onPick 开详情抽屉。本组件只负责把来源列出来，
+ * 不自己存抽屉状态——多条消息各自展开来源列表时，屏幕上只该有一个抽屉，后点的顶掉先点的。
+ *
+ * 开合放在组件内部，不像思考区那样提到 ChatMsg：它没有“生成中自动展开、答完自动收起”
+ * 的时序规则要守，而气泡在流式追加时不重挂载，所以就地存就够；切会话时天然回到收起。
+ */
+function CitationSources({ citations, onPick }: { citations: Citation[]; onPick: (c: Citation) => void }) {
+  const [open, setOpen] = useState(false)
+  const groups = useMemo(() => groupByDocument(citations), [citations])
+  // 只有一篇文档时不再顶一行重复的文档名：每条 [n] 后面的章节路径已经是不同的位置
+  const named = groups.length > 1
   return (
-    <ol className="mt-2 flex flex-wrap gap-1.5 border-t border-gray-100 pt-2">
-      {citations.map((c) => (
-        <li
-          key={c.index}
-          title={c.section_path ?? c.doc_name}
-          className="flex max-w-full items-center gap-1 rounded-md bg-gray-50 px-1.5 py-0.5 text-[11px] text-gray-500"
-        >
-          <span className="font-medium text-gray-700">[{c.index}]</span>
-          <span className="truncate">{c.doc_name}</span>
-          {c.page_start != null && (
-            <span className="shrink-0 text-gray-400">
-              P{c.page_end != null && c.page_end !== c.page_start ? `${c.page_start}-${c.page_end}` : c.page_start}
-            </span>
-          )}
-        </li>
-      ))}
-    </ol>
+    <div className="mt-2 border-t border-gray-100 pt-2">
+      <button
+        type="button"
+        onClick={() => setOpen((o) => !o)}
+        aria-expanded={open}
+        className="flex items-center gap-1.5 rounded-full border border-gray-200 bg-white px-2.5 py-1 text-[11px] text-gray-600 transition hover:bg-gray-50"
+      >
+        {/* 全站单色化：与思考区同款字符三角做开合指示，不引入图标库 */}
+        <span className={`inline-block transition-transform ${open ? 'rotate-90' : ''}`}>▸</span>
+        <svg width={12} height={12} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round">
+          <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+          <polyline points="14 2 14 8 20 8" />
+        </svg>
+        {citations.length} 条来源
+      </button>
+      {open && (
+        <ol className="mt-2 flex flex-col gap-2">
+          {groups.map((g) => (
+            <li key={g.documentId}>
+              {named && (
+                <p className="truncate text-xs font-medium text-gray-800" title={g.docName}>
+                  {g.docName}
+                </p>
+              )}
+              <ul className={named ? 'mt-0.5 flex flex-col gap-0.5' : 'flex flex-col gap-0.5'}>
+                {g.entries.map((c) => (
+                  <li key={c.index}>
+                    <button
+                      type="button"
+                      onClick={() => onPick(c)}
+                      title="查看该来源正文"
+                      className="flex w-full items-baseline gap-1.5 rounded-md px-1 py-0.5 text-left text-[11px] text-gray-500 transition hover:bg-gray-50 hover:text-gray-700"
+                    >
+                      <span className="shrink-0 font-medium text-gray-700">[{c.index}]</span>
+                      <span className="min-w-0 flex-1 truncate" title={c.section_path ?? g.docName}>
+                        {c.section_path ?? (named ? '正文片段' : g.docName)}
+                      </span>
+                      {pageLabel(c) && <span className="shrink-0 text-gray-400">{pageLabel(c)}</span>}
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            </li>
+          ))}
+        </ol>
+      )}
+    </div>
   )
 }
 
@@ -224,6 +291,8 @@ export default function ChatPage() {
   const [deepThink, setDeepThink] = useState<boolean>(readInitialThinking)
   const [loading, setLoading] = useState(false)
   const [toast, setToast] = useState<{ message: string; tone: ToastTone } | null>(null)
+  // 当前正被点开的那一条来源：全部消息共用一个抽屉，屏幕上不会出现两层正文
+  const [source, setSource] = useState<Citation | null>(null)
   const taRef = useRef<HTMLTextAreaElement>(null)
   const scrollRef = useRef<HTMLDivElement>(null)
   const abortRef = useRef<AbortController | null>(null)
@@ -343,6 +412,8 @@ export default function ChatPage() {
     abortRef.current?.abort()
     abortRef.current = null
     if (turnRef.current) abandonTurn(true)
+    // 换会话就把上一会话点开的来源关掉：那块正文不属于眼前的阅读现场，挂在陌生内容右侧只会误导
+    setSource(null)
     const target = parseSplat(splat)
     if (!target.id) {
       setMessages([])
@@ -714,7 +785,9 @@ export default function ChatPage() {
                             ))}
                           </ul>
                         )}
-                        {m.citations && m.citations.length > 0 && <CitationBar citations={m.citations} />}
+                        {m.citations && m.citations.length > 0 && (
+                          <CitationSources citations={m.citations} onPick={setSource} />
+                        )}
                         {foot.length > 0 && (
                           <p className="mt-1.5 text-[11px] text-gray-400">{foot.join(' · ')}</p>
                         )}
@@ -744,6 +817,7 @@ export default function ChatPage() {
       </div>
 
       {toast && <Toast message={toast.message} tone={toast.tone} onDismiss={() => setToast(null)} />}
+      <SourceDrawer citation={source} onClose={() => setSource(null)} />
     </div>
   )
 }
